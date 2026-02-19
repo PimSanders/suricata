@@ -78,6 +78,14 @@ void DetectFilemagicRegister(void)
     sigmatch_table[DETECT_FILEMAGIC].url = "/rules/file-keywords.html#filemagic";
     sigmatch_table[DETECT_FILEMAGIC].Setup = DetectFilemagicSetupNoSupport;
     sigmatch_table[DETECT_FILEMAGIC].flags = SIGMATCH_QUOTES_MANDATORY|SIGMATCH_HANDLE_NEGATION;
+
+    // Also check for file.magic
+    sigmatch_table[DETECT_FILE_MAGIC].name = "file.magic";
+    sigmatch_table[DETECT_FILE_MAGIC].desc = "sticky buffer to match on the file magic";
+    sigmatch_table[DETECT_FILE_MAGIC].url = "/rules/file-keywords.html#filemagic";
+    sigmatch_table[DETECT_FILE_MAGIC].Setup = DetectFilemagicSetupNoSupport;
+    sigmatch_table[DETECT_FILE_MAGIC].flags =
+                SIGMATCH_OPTIONAL_OPT | SIGMATCH_INFO_STICKY_BUFFER | SIGMATCH_SUPPORT_DIR;
 }
 
 #else /* HAVE_MAGIC */
