@@ -49,7 +49,6 @@
 
 #include "util-debug.h"
 #include "util-spm-bm.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 #include "util-file-decompression.h"
 #include "util-profiling.h"
@@ -60,7 +59,6 @@ static void DetectFiledataRegisterTests(void);
 #endif
 static void DetectFiledataSetupCallback(
         const DetectEngineCtx *de_ctx, Signature *s, const DetectBufferType *map);
-static int g_file_data_buffer_id = 0;
 
 /* file API */
 int PrefilterMpmFiledataRegister(DetectEngineCtx *de_ctx, SigGroupHead *sgh, MpmCtx *mpm_ctx,
@@ -68,11 +66,13 @@ int PrefilterMpmFiledataRegister(DetectEngineCtx *de_ctx, SigGroupHead *sgh, Mpm
 
 // file protocols with common file handling
 typedef struct {
-    AppProto alproto;
     int direction;
-    int to_client_progress;
-    int to_server_progress;
-} DetectFileHandlerProtocol_t;
+    AppProto alproto;
+    uint8_t progress_ts;
+    uint8_t sub_state_ts;
+    uint8_t progress_tc;
+    uint8_t sub_state_tc;
+} DetectFileHandlerProtocol;
 
 /* Table with all filehandler registrations */
 DetectFileHandlerTableElmt filehandler_table[DETECT_TBLSIZE_STATIC];
@@ -80,24 +80,29 @@ DetectFileHandlerTableElmt filehandler_table[DETECT_TBLSIZE_STATIC];
 #define ALPROTO_WITHFILES_MAX 16
 
 // file protocols with common file handling
-DetectFileHandlerProtocol_t al_protocols[ALPROTO_WITHFILES_MAX] = {
+DetectFileHandlerProtocol al_protocols[ALPROTO_WITHFILES_MAX] = {
     { .alproto = ALPROTO_NFS, .direction = SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT },
     { .alproto = ALPROTO_SMB, .direction = SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT },
     { .alproto = ALPROTO_FTP, .direction = SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT },
     { .alproto = ALPROTO_FTPDATA, .direction = SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT },
     { .alproto = ALPROTO_HTTP1,
             .direction = SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT,
-            .to_client_progress = HTP_RESPONSE_PROGRESS_BODY,
-            .to_server_progress = HTP_REQUEST_PROGRESS_BODY },
-    { .alproto = ALPROTO_HTTP2,
+            .progress_tc = HTP_RESPONSE_PROGRESS_BODY,
+            .progress_ts = HTP_REQUEST_PROGRESS_BODY },
+    {
+            .alproto = ALPROTO_HTTP2,
             .direction = SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT,
-            .to_client_progress = HTTP2StateDataServer,
-            .to_server_progress = HTTP2StateDataClient },
-    { .alproto = ALPROTO_SMTP, .direction = SIG_FLAG_TOSERVER }, { .alproto = ALPROTO_UNKNOWN }
+            .progress_tc = HTTP2ProgData,
+            .sub_state_tc = HTTP2TxTypeStream,
+            .progress_ts = HTTP2ProgData,
+            .sub_state_ts = HTTP2TxTypeStream,
+    },
+    { .alproto = ALPROTO_SMTP, .direction = SIG_FLAG_TOSERVER, .progress_ts = SMTP_REQUEST_DATA },
+    { .alproto = ALPROTO_UNKNOWN }
 };
 
 void DetectFileRegisterProto(
-        AppProto alproto, int direction, int to_client_progress, int to_server_progress)
+        AppProto alproto, int direction, uint8_t progress_tc, uint8_t progress_ts)
 {
     size_t i = 0;
     while (i < ALPROTO_WITHFILES_MAX && al_protocols[i].alproto != ALPROTO_UNKNOWN) {
@@ -108,8 +113,8 @@ void DetectFileRegisterProto(
     }
     al_protocols[i].alproto = alproto;
     al_protocols[i].direction = direction;
-    al_protocols[i].to_client_progress = to_client_progress;
-    al_protocols[i].to_server_progress = to_server_progress;
+    al_protocols[i].progress_tc = progress_tc;
+    al_protocols[i].progress_ts = progress_ts;
     if (i + 1 < ALPROTO_WITHFILES_MAX) {
         al_protocols[i + 1].alproto = ALPROTO_UNKNOWN;
     }
@@ -118,26 +123,24 @@ void DetectFileRegisterProto(
 void DetectFileRegisterFileProtocols(DetectFileHandlerTableElmt *reg)
 {
     for (size_t i = 0; i < g_alproto_max; i++) {
-        if (al_protocols[i].alproto == ALPROTO_UNKNOWN) {
+        DetectFileHandlerProtocol *p = &al_protocols[i];
+        if (p->alproto == ALPROTO_UNKNOWN) {
             break;
         }
-        int direction = al_protocols[i].direction == 0
-                                ? (int)(SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT)
-                                : al_protocols[i].direction;
+        int direction =
+                p->direction == 0 ? (int)(SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT) : p->direction;
 
         if (direction & SIG_FLAG_TOCLIENT) {
-            DetectAppLayerMpmRegister(reg->name, SIG_FLAG_TOCLIENT, reg->priority, reg->PrefilterFn,
-                    reg->GetData, al_protocols[i].alproto, al_protocols[i].to_client_progress);
-            DetectAppLayerInspectEngineRegister(reg->name, al_protocols[i].alproto,
-                    SIG_FLAG_TOCLIENT, al_protocols[i].to_client_progress, reg->Callback,
-                    reg->GetData);
+            DetectAppLayerMpmRegisterSubState(reg->name, SIG_FLAG_TOCLIENT, reg->priority,
+                    reg->PrefilterFn, NULL, p->alproto, p->sub_state_tc, p->progress_tc);
+            DetectAppLayerInspectEngineRegisterSubState(reg->name, p->alproto, SIG_FLAG_TOCLIENT,
+                    p->sub_state_tc, p->progress_tc, reg->Callback, NULL);
         }
         if (direction & SIG_FLAG_TOSERVER) {
-            DetectAppLayerMpmRegister(reg->name, SIG_FLAG_TOSERVER, reg->priority, reg->PrefilterFn,
-                    reg->GetData, al_protocols[i].alproto, al_protocols[i].to_server_progress);
-            DetectAppLayerInspectEngineRegister(reg->name, al_protocols[i].alproto,
-                    SIG_FLAG_TOSERVER, al_protocols[i].to_server_progress, reg->Callback,
-                    reg->GetData);
+            DetectAppLayerMpmRegisterSubState(reg->name, SIG_FLAG_TOSERVER, reg->priority,
+                    reg->PrefilterFn, NULL, p->alproto, p->sub_state_ts, p->progress_ts);
+            DetectAppLayerInspectEngineRegisterSubState(reg->name, p->alproto, SIG_FLAG_TOSERVER,
+                    p->sub_state_ts, p->progress_ts, reg->Callback, NULL);
         }
     }
 }
@@ -167,8 +170,6 @@ void DetectFiledataRegister(void)
 
     DetectBufferTypeSetDescriptionByName("file_data", "data from tracked files");
     DetectBufferTypeSupportsMultiInstance("file_data");
-
-    g_file_data_buffer_id = DetectBufferTypeGetByName("file_data");
 }
 
 static void SetupDetectEngineConfig(DetectEngineCtx *de_ctx) {
@@ -185,6 +186,9 @@ static void SetupDetectEngineConfig(DetectEngineCtx *de_ctx) {
     }
 
     /* add protocol specific settings here */
+
+    /* help scan-build understand the protocol specific logic is within the array bounds. */
+    DEBUG_VALIDATE_BUG_ON(ALPROTO_SMTP >= g_alproto_max);
 
     /* SMTP */
     de_ctx->filedata_config[ALPROTO_SMTP].content_limit = smtp_config.content_limit;
@@ -277,9 +281,9 @@ static inline InspectionBuffer *FiledataWithXformsGetDataCallback(DetectEngineTh
         return buffer;
     }
 
+    buffer->inspect_offset = base_buffer->inspect_offset;
     InspectionBufferSetupMulti(
             det_ctx, buffer, transforms, base_buffer->inspect, base_buffer->inspect_len);
-    buffer->inspect_offset = base_buffer->inspect_offset;
     SCLogDebug("xformed buffer %p size %u", buffer, buffer->inspect_len);
     SCReturnPtr(buffer, "InspectionBuffer");
 }
@@ -345,24 +349,33 @@ static InspectionBuffer *FiledataGetDataCallback(DetectEngineThreadCtx *det_ctx,
         HtpState *htp_state = f->alstate;
         ips = htp_state->cfg->http_body_inline;
 
-        const bool body_done = AppLayerParserGetStateProgress(IPPROTO_TCP, ALPROTO_HTTP1, tx,
-                                       flow_flags) > HTP_RESPONSE_PROGRESS_BODY;
+        /* a file is carried by one body: a request file is deferred by the
+         * request body, a response file by the response body. */
+        const bool to_server = (flow_flags & STREAM_TOSERVER) != 0;
+        const uint8_t body_progress =
+                to_server ? HTP_REQUEST_PROGRESS_BODY : HTP_RESPONSE_PROGRESS_BODY;
+        const uint32_t body_limit = to_server ? htp_state->cfg->request.body_limit
+                                              : htp_state->cfg->response.body_limit;
 
-        SCLogDebug("response.body_limit %u file_size %" PRIu64
-                   ", cur_file->inspect_min_size %" PRIu32 ", EOF %s, progress > body? %s",
-                htp_state->cfg->response.body_limit, file_size, cur_file->inspect_min_size,
-                flow_flags & STREAM_EOF ? "true" : "false", BOOL2STR(body_done));
+        const bool body_done = AppLayerParserGetStateProgress(
+                                       IPPROTO_TCP, ALPROTO_HTTP1, tx, flow_flags) > body_progress;
+
+        SCLogDebug("%s.body_limit %u file_size %" PRIu64 ", cur_file->inspect_min_size %" PRIu32
+                   ", EOF %s, progress > body? %s",
+                to_server ? "request" : "response", body_limit, file_size,
+                cur_file->inspect_min_size, flow_flags & STREAM_EOF ? "true" : "false",
+                BOOL2STR(body_done));
 
         if (!htp_state->cfg->http_body_inline) {
             /* inspect the body if the transfer is complete or we have hit
              * our body size limit */
-            if ((htp_state->cfg->response.body_limit == 0 ||
-                        file_size < htp_state->cfg->response.body_limit) &&
+            if ((body_limit == 0 || file_size < body_limit) &&
                     file_size < cur_file->inspect_min_size && !body_done &&
-                    !(flow_flags & STREAM_EOF)) {
-                SCLogDebug("we still haven't seen the entire response body.  "
+                    !(flow_flags & STREAM_EOF) && !(cur_file->state > FILE_STATE_OPENED)) {
+                SCLogDebug("we still haven't seen the entire %s body.  "
                            "Let's defer body inspection till we see the "
-                           "entire body.");
+                           "entire body.",
+                        to_server ? "request" : "response");
                 goto empty_return;
             }
             SCLogDebug("inline and we're continuing");
@@ -489,13 +502,14 @@ uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadC
     if (ffc == NULL) {
         return DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES;
     }
+    const bool eof =
+            (AppLayerParserGetStateProgress(f->proto, f->alproto, txv, flags) > engine->progress);
     if (ffc->head == NULL) {
-        const bool eof = (AppLayerParserGetStateProgress(f->proto, f->alproto, txv, flags) >
-                          engine->progress);
         if (eof && engine->match_on_null) {
             return DETECT_ENGINE_INSPECT_SIG_MATCH;
         }
-        return DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
+        return eof ? DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES
+                   : DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
     }
 
     int local_file_id = 0;
@@ -508,8 +522,8 @@ uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadC
             continue;
         }
 
-        bool eof = (file->state == FILE_STATE_CLOSED);
-        uint8_t ciflags = eof ? DETECT_CI_FLAGS_END : 0;
+        bool file_done = (file->state == FILE_STATE_CLOSED);
+        uint8_t ciflags = file_done ? DETECT_CI_FLAGS_END : 0;
         if (buffer->inspect_offset == 0)
             ciflags |= DETECT_CI_FLAGS_START;
 
@@ -522,8 +536,20 @@ uint8_t DetectEngineInspectFiledata(DetectEngineCtx *de_ctx, DetectEngineThreadC
         local_file_id++;
     }
 
+    /* Only definitive once the tx moved past the engine's progress: a new file
+     * may still be added to the tx while it is in progress. */
+    if (eof) {
+        return DETECT_ENGINE_INSPECT_SIG_CANT_MATCH_FILES;
+    }
     return DETECT_ENGINE_INSPECT_SIG_NO_MATCH;
 }
+
+typedef struct PrefilterMpmFiledata {
+    int list_id;
+    int base_list_id;
+    const MpmCtx *mpm_ctx;
+    const DetectEngineTransforms *transforms;
+} PrefilterMpmFiledata;
 
 /** \brief Filedata Filedata Mpm prefilter callback
  *
@@ -587,8 +613,8 @@ int PrefilterMpmFiledataRegister(DetectEngineCtx *de_ctx, SigGroupHead *sgh, Mpm
     pectx->mpm_ctx = mpm_ctx;
     pectx->transforms = &mpm_reg->transforms;
 
-    return PrefilterAppendTxEngine(de_ctx, sgh, PrefilterTxFiledata,
-            mpm_reg->app_v2.alproto, mpm_reg->app_v2.tx_min_progress,
+    return PrefilterAppendTxEngineSubState(de_ctx, sgh, PrefilterTxFiledata,
+            mpm_reg->app_v2.alproto, mpm_reg->app_v2.sub_state, mpm_reg->app_v2.tx_min_progress,
             pectx, PrefilterMpmFiledataFree, mpm_reg->pname);
 }
 

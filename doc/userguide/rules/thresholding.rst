@@ -9,15 +9,70 @@ Thresholding can be configured per rule and also globally, see
 Thresholds are tracked in a hash table that is sized according to configuration, see:
 :ref:`suricata-yaml-thresholds`.
 
-**IMPORTANT** for both ``threshold`` and ``detection_filter`` keywords
+**IMPORTANT NOTES**
 
 .. note::
 
-  Rules that contain ``flowbits``, ``flowints``, etc will still have those actions performed when the rule
-  contains one of the ``threshold`` keywords. Those actions are not subject to the threshold limits.
+  **For limit, backoff and both**, rule actions ``drop`` (IPS mode) and
+  ``reject`` are applied to each packet (not only the one that meets the limit
+  condition).
+  ``both`` only behaves like that once it has reached its count.
+  ``backoff`` does not have its rule action applied to the first match, when
+  count > 1.
 
-  Rule actions ``drop`` (IPS mode) and ``reject`` are applied to each packet
-  (not only the one that meets the limit condition).
+  **For detection_filter, and types both and threshold** neither the rule
+  action nor its alert are applied before (threshold and both) or at
+  (detection_filter) the count limit.
+
+  Important Distinction:
+
+    - detection_filter: action applied on every match after Cth
+    - type threshold: action applied on Cth match, then reset
+
+.. note:: for any thresholding mechanism, including threshold.config:
+
+  Keywords that change state are not subject to threshold limits. They are
+  applied even when the alert is suppressed.
+
+  ``tag`` is skipped when thresholding drops the
+  match completely.
+
+  Post-matching Keywords:
+    - flowbits (set / unset)
+    - flowint (= / + / -)
+    - xbits (set / unset / toggle)
+    - hostbits (set / unset / toggle)
+    - bypass
+    - config
+    - filestore
+    - tls_store
+    - replace
+    - nfq_set_mark (in NFQ)
+    - pcre (when it captures into a variable)
+
+  Applied at Keyword-evaluating time (even without a match):
+    - dataset (set / unset)
+    - lua scripts setting flowvars and flowints
+
+
+.. note::
+
+   In Firewall Mode, the ``threshold`` keyword is not supported in firewall
+   rules, and ``threshold.config`` entries may not name a firewall rule's
+   signature id.
+   An offending rule leads to a fatal error on engine initialization or rule
+   reload (as with any failing rule in Firewall Mode): Suricata exits rather
+   than silently ignoring the rule.
+
+   Similarly, ``detection_filter`` is not supported in firewall rules.
+
+   A ``threshold.config`` entry naming a firewall rule is a fatal error on
+   startup when ``--init-errors-fatal`` is set. Without that, or on rule
+   reload, the engine ignores the entry with a per-sid warning.
+
+   If a wildcard is used (sid 0, any gid), firewall rules are skipped and a
+   warning reports how many were ignored; the entry still applies to threat
+   detection rules.
 
 threshold
 ---------

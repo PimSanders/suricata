@@ -46,6 +46,8 @@ Valid values are :
 
 where ``UNASSIGNED`` refers to message type code 0.
 
+See ``suricata --list-keywords=json | jq '."mqtt.type".enum_values'``
+
 mqtt.type uses an :ref:`unsigned 8-bits integer <rules-integer-keywords>`.
 
 mqtt.type is also a :ref:`multi-integer <multi-integers>`.
@@ -97,6 +99,8 @@ mqtt.reason_code
 Match on the numeric value of the reason code that is used in MQTT 5.0 for some message types. Please refer to the specification for the meaning of these values, which are often specific to the message type in question.
 
 mqtt.reason_code uses an :ref:`unsigned 8-bits integer <rules-integer-keywords>`.
+
+mqtt.reason_code is also a :ref:`multi-integer <multi-integers>`.
 
 Examples::
 

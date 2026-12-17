@@ -3,7 +3,7 @@
 Firewall Mode Design
 ********************
 
-.. note:: In Suricata 8 the firewall mode is experimental and subject to change.
+.. note:: Suricata firewall mode features and behavior are still subject to change.
 
 The firewall mode in Suricata allows the use of a ruleset that has different
 properties than the default "threat detection" rulesets:
@@ -18,12 +18,32 @@ properties than the default "threat detection" rulesets:
 Concepts
 ========
 
+.. _firewall-vs-td:
+
+Firewall vs Threat Detection (TD)
+---------------------------------
+
+The interaction between firewall and TD is concepualized as if they are 2 seperate
+instances, where the firewall instance runs first, and it passes along to the TD
+instance what is accepted by the firewall.
+
+This is reflected in the :ref:`stats<firewall mode stats>`, where a packet
+accepted by the firewall is counted as ``firewall.accepted``. If it was also
+allowed by TD, it will additionally be counted as ``ips.accepted``. If it was
+dropped by firewall, only ``firewall.blocked`` will be incremented. No
+``ips.*`` counter will be updated as conceptually the TD instance won't have
+seen the packet.
+
+.. note:: If a firewall rule uses the :ref:`bypass keyword<bypass-keyword>`, an
+   accepted packet will not be passed along to the TD step of the pipeline.
+
 Tables
 ------
 
 A ``table`` is a collection of rules with different properties. These tables are built-in.
 No custom tables can be created. Tables are available within the scope of packet layer
-and application layer (if available). Each rule can define its own :ref:`action scope<ips_action_scopes>`.
+and application layer (if available). Each rule can define its own
+:ref:`action scope<ips_action_scopes>`.
 
 Packet layer tables
 ~~~~~~~~~~~~~~~~~~~
@@ -35,11 +55,11 @@ Rules categorized in the following tables apply to all packets.
     +-----------------------+--------------------------------------------------------------------+----------------+--------------------------------+
     |          Table        |                             Description                            | Default Policy |           Rule Order           |
     +=======================+====================================================================+================+================================+
-    | ``packet:pre_flow``   | Firewall rules to be evaluated before flow is created/updated      | ``drop:packet``|   As appears in the rule file  |
+    | ``packet:pre_flow``   | Firewall rules to be evaluated before flow is created/updated      | ``accept:hook``| As appears in the rule file    |
     +-----------------------+--------------------------------------------------------------------+----------------+--------------------------------+
-    | ``packet:pre_stream`` | Firewall rules to be evaluated before stream is updated            | ``drop:packet``|   As appears in the rule file  |
+    | ``packet:pre_stream`` | Firewall rules to be evaluated before stream is updated            | ``accept:hook``| As appears in the rule file    |
     +-----------------------+--------------------------------------------------------------------+----------------+--------------------------------+
-    | ``packet:filter``     | Firewall rules to be evaluated against every packet after decoding | ``drop:packet``|   As appears in the rule file  |
+    | ``packet:filter``     | Firewall rules to be evaluated against every packet after decoding | ``drop:packet``| As appears in the rule file    |
     +-----------------------+--------------------------------------------------------------------+----------------+--------------------------------+
     | ``packet:td``         | Generic IDS/IPS threat detection rules                             | ``accept:hook``| Internal IDS/IPS rule ordering |
     +-----------------------+--------------------------------------------------------------------+----------------+--------------------------------+
@@ -49,7 +69,7 @@ Application layer tables
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
 If applayer is available, rules from the following tables apply. The tables for the
-application layer are per app layer protocol and per protocol state. e.g. ``http:request_line``.
+application layer are per app layer protocol and per protocol state. e.g. ``http1:request_line``.
 
 
 .. table::
@@ -57,9 +77,9 @@ application layer are per app layer protocol and per protocol state. e.g. ``http
     +----------------+--------------------------------------------------------------------------+----------------+--------------------------------+
     |      Table     |                                Description                               | Default Policy |           Rule Order           |
     +================+==========================================================================+================+================================+
-    | ``app:filter`` | Firewall rules to be evaluated per applayer protocol and state           | ``drop:flow``  |   As appears in the rule file  |
+    | ``app:filter`` | Firewall rules to be evaluated per applayer protocol and state           | ``drop:flow``  | As appears in the rule file    |
     +----------------+--------------------------------------------------------------------------+----------------+--------------------------------+
-    | ``app:td``     | Generic IDS/IPS threat detection rules                                   | ``accept:hook``| Internal IDS/IPS rule ordering |
+    | ``app:td``     | App-layer IDS/IPS threat detection rules                                 | ``accept:hook``| Internal IDS/IPS rule ordering |
     +----------------+--------------------------------------------------------------------------+----------------+--------------------------------+
 
 
@@ -93,8 +113,51 @@ drop
 * ``packet`` drop this packet directly, don't eval any further rules
 * ``flow`` drop this packet as with ``packet`` and drop all future packets in this flow
 
-.. note:: the action ``pass`` is not available in firewall rules due to ambiguity around
-   the existing meaning for threat detection rules.
+.. note:: unlike in threat detection mode rules, a ``drop`` in a firewall rule does not
+   imply alert
+
+pass
+~~~~
+
+``pass`` is not available as a primary firewall action, but can be used as a secondary
+action in firewall rules. The effect of the action will only apply to threat detection rules.
+
+alert
+~~~~~
+
+``alert`` is not available as a primary firewall action, but can be used as a secondary
+action in firewall rules. The effect will be the creation of an alert event when the
+firewall rule matches.
+
+For application layer transactions the alert event carries a ``firewall`` object with
+the resolved ``policy`` and, when the protocol registers a state name callback, the
+``hook`` the rule was registered at. Protocols without such a callback (``quic``,
+``modbus``, ``rdp``) omit the ``hook`` key; the policy is still reported.
+
+config
+~~~~~~
+
+``config`` is a primary firewall action used to apply the setting of the ``config``
+rule keyword when the rule matches, see :doc:`../rules/config`.
+The ``config`` action does not issue a verdict for the packet or the flow, so the
+other tables are still evaluated. It is not available as a secondary action.
+
+Multi action rules
+~~~~~~~~~~~~~~~~~~
+
+In firewall rules, multiple actions can be specified: a primary firewall action, followed
+by one or more secondary actions.
+
+Example::
+
+    accept:flow,pass:flow,alert tls:client_hello ... tls.sni; ...
+
+In this example the first action ``accept:flow`` is the primary firewall action. When the
+rule matches, the flow will be accepted. The secondary actions ``pass:flow`` and ``alert`` are
+evaluated in the context of the threat detection engine.
+
+.. note:: the secondary actions are only evaluated if the primary firewall action is accepted.
+   This is different from the behavior of the ``pass`` action in threat detection mode.
 
 .. _rule-hooks:
 
@@ -132,6 +195,10 @@ In the firewall case it will be::
     accept:hook http1:request_line ... http.uri; ...
 
 All available applayer hooks are available via commandline option ``--list-app-layer-hooks``.
+
+.. note::
+
+  Rules using app-layer hooks cannot use packet keywords such as ``dsize``
 
 general
 ^^^^^^^
@@ -181,19 +248,27 @@ Available states:
 
 Request (``to_server``) side:
 
-* ``client_in_progress``
-* ``client_hello_done``
-* ``client_cert_done``
-* ``client_handshake_done``
+* ``client_started``
+* ``client_hello``
+* ``client_cert``
+* ``client_data``
 * ``client_finished``
+
+The ``client_hello`` state names the ClientHello message being parsed:
+it is entered when the message starts, so the fragments of a hello split
+over several TLS records are all decided at ``client_hello``. The hello
+data (SNI, version, ...) is available once the final fragment completes
+the message, which moves the state to ``client_cert``; rules evaluated
+on the earlier fragments see the buffers still empty, the same way a
+split HTTP request line is in ``request_line`` before the line is
+complete.
 
 Response (``to_client``) side:
 
-* ``server_in_progress``
+* ``server_started``
 * ``server_hello``
-* ``server_cert_done``
-* ``server_hello_done``
-* ``server_handshake_done``
+* ``server_cert``
+* ``server_data``
 * ``server_finished``
 
 ssh
@@ -201,6 +276,24 @@ ssh
 
 Available states are listed in :ref:`ssh-hooks`.
 
+Auto-accept prior states
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+To avoid creating lots of boilerplate ``accept`` rules there is a special notation to have
+a rule accept not just the hook it matches in, but also the hooks before it.
+
+Example::
+
+    accept:flow tls:<client_hello ... tls.sni; content:"suricata.io"; ...
+
+The main matching logic here is in the ``tls:client_hello`` hook. The
+state before it, ``tls:client_started``, is also accepted, as if the
+ruleset was actually::
+
+    accept:hook tls:client_started ...
+    accept:flow tls:client_hello ... tls.sni; content:"suricata.io"; ...
+
+This logic only applies to the ``app:filter`` table.
 
 Firewall pipeline
 -----------------
@@ -224,7 +317,9 @@ In ``app:*:*`` the per application layer states are all evaluated at least once.
 these states an ``accept:hook`` is required to progress to the next state. When all available states
 have been accepted, the pipeline moves to the final table ``app:td`` (application layer threat
 detection). A ``drop`` in the ``app:filter`` table is immediate, however and ``accept`` is
-conditional on the verdict of the ``app:td`` table.
+conditional on the verdict of the ``app:td`` table. With several transactions in one packet
+(e.g. pipelined requests), a ``drop`` for any of them drops the packet, even if another one was
+accepted.
 
 The default ``drop`` in one of the ``app:*:*`` tables is a ``drop:flow``. This means that the
 current packet as well as all future packets from that flow are dropped.
@@ -259,7 +354,96 @@ Firewall rules are loaded first and separately from the following section of ``s
     - fw.rules
 
 One can optionally, also load firewall rules exclusively from commandline using the
-``--firewall-rules-exclusive`` option.
+``--firewall-rules-exclusive`` option. Note that this option blocks hot rule reloads, just like
+the ``-S`` option in thread detection rules.
 
 Firewall rules are available in the file ``firewall.json`` as a part of the output
 of :ref:`engine analysis<config:engine-analysis>`.
+
+Bridge vs router
+================
+
+The firewall mode can be used with capture methods in bridge and router mode. When using
+the bridge mode, the default drop policy will also apply to non-IP protocols, like ARP.
+
+For ARP to work, a rule to accept it is required:
+
+::
+
+    accept:packet arp:all any any -> any any (sid:200;)
+
+Other ethernet types can be accepted by using generic ethernet rules, with the ``ether.hdr`` keyword.
+
+The example below accepts ARP again, using this mechanism.
+
+::
+
+    accept:packet ether:all any any -> any any (ether.hdr; content:"|08 06|"; offset:12; depth:2; sid:1;)
+
+
+Default policies
+================
+
+Each hook has a default policy applied to traffic that no firewall rule handled.
+By default ``packet.filter`` enforces ``drop:packet``, ``packet.pre-flow`` and
+``packet.pre-stream`` enforce ``accept:hook``, and every ``app`` hook enforces
+``drop:flow``.
+
+Defaults are configured in the ``firewall.policies`` block. A ``default-policy``
+for any hook may be given at several levels and the most specific present
+setting wins::
+
+    firewall:
+      policies:
+        default-policy: ["accept:hook"]     # global fallback (all hooks)
+        packet:
+          default-policy: ["drop:packet"]   # fallback for packet hooks
+          filter:     ["reject:packet"]
+          pre-flow:   ["accept:hook"]
+          pre-stream: ["accept:hook"]
+        app:
+          default-policy: ["drop:flow"]     # fallback for all app hooks
+          dns:
+            default-policy: ["drop:flow"]   # fallback for dns hooks
+            request-started: ["accept:hook"]
+            # Drop and alert on all DNS requests that are not allowed in
+            # firewall.rules.
+            request-complete: ["drop:flow", "alert"]
+            # Accept all responses.
+            response-started: ["accept:tx"]
+          # Define default policies for protocols with sub states
+          http2:
+            default-policy: ["drop:flow"]   # fallback for all http2 hooks
+            stream:
+              default-policy: ["drop:flow"] # fallback for http2 stream hooks
+              request-started: ["accept:hook"]
+            global:
+              request-started: ["accept:hook"]
+
+Precedence:
+
+* packet hook: ``packet.<hook>`` > ``packet.default-policy`` >
+  ``policies.default-policy`` > built-in (``drop:packet`` or ``accept:hook``)
+* app hook: ``app.<proto>.<hook>`` > ``app.<proto>.default-policy`` >
+  ``app.default-policy`` > ``policies.default-policy`` > built-in (``drop:flow``)
+* app hook in a sub state: ``app.<proto>.<sub state>.<hook>`` >
+  ``app.<proto>.<sub state>.default-policy`` > ``app.<proto>.default-policy`` >
+  ``app.default-policy`` > ``policies.default-policy`` > built-in (``drop:flow``)
+
+An action scope must be valid for the hook it is applied to. For example,
+defining ``accept:tx`` as a global default policy will fail to start Suricata,
+because ``packet`` policies do not accept ``tx``.
+Similarly, ``packet.pre-flow`` only accepts the ``packet`` and ``hook`` scopes,
+so a ``drop:flow`` set in ``policies.default-policy`` or
+``packet.default-policy`` will fail to start Suricata.
+Cover such hooks with a more specific setting so the incompatible default never
+reaches them::
+
+    firewall:
+      policies:
+        default-policy: ["drop:flow"]
+        packet:
+          pre-flow: ["accept:hook"]
+
+A ``<`` hook rule at the protocol's first state (progress 0) is accepted and is
+equivalent to the plain hook form, as there are no prior states to auto-accept.

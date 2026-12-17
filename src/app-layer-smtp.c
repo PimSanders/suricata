@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -21,13 +21,8 @@
  * \author Anoop Saldanha <anoopsaldanha@gmail.com>
  */
 
-#include "suricata.h"
 #include "suricata-common.h"
-#include "decode.h"
 
-#include "stream-tcp.h"
-
-#include "app-layer.h"
 #include "app-layer-detect-proto.h"
 #include "app-layer-protos.h"
 #include "app-layer-parser.h"
@@ -39,21 +34,20 @@
 #include "util-mpm.h"
 #include "util-debug.h"
 #include "util-byte.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 #include "util-memcmp.h"
-#include "flow-util.h"
 
-#include "detect-engine.h"
 #include "detect-engine-state.h"
-#include "detect-engine-build.h"
-#include "detect-parse.h"
 
 #include "conf.h"
 
-#include "util-mem.h"
 #include "util-misc.h"
 #include "util-validate.h"
+#include "detect.h"
+#include "flow.h"
+#include "rust.h"
+#include "stream-tcp-reassemble.h"
+#include "util-prefilter.h"
 
 /* content-limit default value */
 #define FILEDATA_CONTENT_LIMIT 100000
@@ -95,8 +89,16 @@
 /* All other commands are represented by this var */
 #define SMTP_COMMAND_OTHER_CMD 5
 #define SMTP_COMMAND_RSET      6
+#define SMTP_COMMAND_QUIT      7
+/* Pseudo command used to match the final BDAT reply to its transaction. */
+#define SMTP_COMMAND_BDAT_LAST 8
 
 #define SMTP_DEFAULT_MAX_TX 256
+#define SMTP_DEFAULT_MAX_RCPT_SIZE (64 * 1024)
+#define SMTP_DEFAULT_MAX_RCPT      1000
+
+/* command buffer tx id for commands with no owning transaction */
+#define SMTP_NO_TX_ID UINT64_MAX
 
 typedef struct SMTPInput_ {
     /* current input that is being parsed */
@@ -126,6 +128,7 @@ SCEnumCharMap smtp_decoder_event_table[] = {
     { "MAX_REPLY_LINE_LEN_EXCEEDED", SMTP_DECODER_EVENT_MAX_REPLY_LINE_LEN_EXCEEDED },
     { "INVALID_PIPELINED_SEQUENCE", SMTP_DECODER_EVENT_INVALID_PIPELINED_SEQUENCE },
     { "BDAT_CHUNK_LEN_EXCEEDED", SMTP_DECODER_EVENT_BDAT_CHUNK_LEN_EXCEEDED },
+    { "INVALID_BDAT", SMTP_DECODER_EVENT_INVALID_BDAT },
     { "NO_SERVER_WELCOME_MESSAGE", SMTP_DECODER_EVENT_NO_SERVER_WELCOME_MESSAGE },
     { "TLS_REJECTED", SMTP_DECODER_EVENT_TLS_REJECTED },
     { "DATA_COMMAND_REJECTED", SMTP_DECODER_EVENT_DATA_COMMAND_REJECTED },
@@ -146,6 +149,13 @@ SCEnumCharMap smtp_decoder_event_table[] = {
     { "DUPLICATE_FIELDS", SMTP_DECODER_EVENT_DUPLICATE_FIELDS },
     { "UNPARSABLE_CONTENT", SMTP_DECODER_EVENT_UNPARSABLE_CONTENT },
     { "TRUNCATED_LINE", SMTP_DECODER_EVENT_TRUNCATED_LINE },
+    { "MAX_RCPT_SIZE_EXCEEDED", SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED },
+    { "TOO_MANY_RECIPIENTS", SMTP_DECODER_EVENT_TOO_MANY_RECIPIENTS },
+    { "MIME_MAX_HEADERS", SMTP_DECODER_EVENT_MIME_MAX_HEADERS },
+    { "MIME_MAX_URLS", SMTP_DECODER_EVENT_MIME_MAX_URLS },
+    { "MIME_MAX_BOUNDARIES", SMTP_DECODER_EVENT_MIME_MAX_BOUNDARIES },
+    { "MIME_MAX_ATTACHMENTS", SMTP_DECODER_EVENT_MIME_MAX_ATTACHMENTS },
+    { "MIME_TRUNCATED_HEADER_VALUE", SMTP_DECODER_EVENT_MIME_TRUNCATED_HEADER_VALUE },
     { NULL, -1 },
 };
 
@@ -184,6 +194,76 @@ static const char *SMTPGetFrameNameById(const uint8_t frame_id)
 {
     const char *name = SCMapEnumValueToName(frame_id, smtp_frame_table);
     return name;
+}
+
+static SCEnumCharMap smtp_state_client_table[] = {
+    { "request_started", SMTP_REQUEST_STARTED },
+    { "request_data", SMTP_REQUEST_DATA },
+    { "request_complete", SMTP_REQUEST_COMPLETE },
+    { NULL, -1 },
+};
+
+static SCEnumCharMap smtp_state_server_table[] = {
+    { "response_started", SMTP_RESPONSE_STARTED },
+    { "response_data", SMTP_RESPONSE_DATA },
+    { "response_complete", SMTP_RESPONSE_COMPLETE },
+    { NULL, -1 },
+};
+
+static int SMTPStateGetStateIdByName(const char *name, const uint8_t direction)
+{
+    SCEnumCharMap *map =
+            direction == STREAM_TOSERVER ? smtp_state_client_table : smtp_state_server_table;
+    int id = SCMapEnumNameToValue(name, map);
+    if (id < 0) {
+        return -1;
+    }
+    return id;
+}
+
+static const char *SMTPStateGetStateNameById(const int id, const uint8_t direction)
+{
+    SCEnumCharMap *map =
+            direction == STREAM_TOSERVER ? smtp_state_client_table : smtp_state_server_table;
+    return SCMapEnumValueToName(id, map);
+}
+
+static inline void SMTPSetProgressTS(SMTPTransaction *tx, uint8_t progress)
+{
+    if (tx != NULL && tx->progress_ts < progress) {
+        tx->progress_ts = progress;
+    }
+}
+
+static inline void SMTPSetProgressTC(SMTPTransaction *tx, uint8_t progress)
+{
+    if (tx != NULL && tx->progress_tc < progress) {
+        tx->progress_tc = progress;
+        tx->tx_data.updated_tc = true;
+    }
+}
+
+static inline void SMTPTransactionCompleteTS(SMTPTransaction *tx)
+{
+    DEBUG_VALIDATE_BUG_ON(tx == NULL);
+    if (tx) {
+        SMTPSetProgressTS(tx, SMTP_REQUEST_COMPLETE);
+        SCLogDebug("marked tx as ts complete");
+    }
+}
+
+static inline void SMTPTransactionCompleteTC(SMTPTransaction *tx)
+{
+    DEBUG_VALIDATE_BUG_ON(tx == NULL);
+    if (tx) {
+        SMTPSetProgressTC(tx, SMTP_RESPONSE_COMPLETE);
+        SCLogDebug("marked tx as tc complete");
+    }
+}
+
+static bool SMTPTransactionRequestIsComplete(const SMTPTransaction *tx)
+{
+    return tx && tx->progress_ts == SMTP_REQUEST_COMPLETE;
 }
 
 typedef struct SMTPThreadCtx_ {
@@ -295,11 +375,19 @@ SMTPConfig smtp_config = {
     .content_limit = FILEDATA_CONTENT_LIMIT,
     .content_inspect_min_size = FILEDATA_CONTENT_INSPECT_MIN_SIZE,
     .content_inspect_window = FILEDATA_CONTENT_INSPECT_WINDOW,
+    .max_rcpt_size = SMTP_DEFAULT_MAX_RCPT_SIZE,
     .raw_extraction = SMTP_RAW_EXTRACTION_DEFAULT_VALUE,
+    .max_rcpt = SMTP_DEFAULT_MAX_RCPT,
     STREAMING_BUFFER_CONFIG_INITIALIZER,
 };
 
 static SMTPString *SMTPStringAlloc(void);
+
+/** \brief bytes one recipient counts against max-rcpt-size */
+static inline uint32_t SMTPStringSize(uint16_t len)
+{
+    return (uint32_t)sizeof(SMTPString) + len;
+}
 
 #define SCHEME_SUFFIX_LEN 3
 
@@ -452,13 +540,37 @@ static void SMTPConfigure(void) {
     uint64_t value = SMTP_DEFAULT_MAX_TX;
     smtp_config.max_tx = SMTP_DEFAULT_MAX_TX;
     const char *str = NULL;
-    if (SCConfGet("app-layer.protocols.smtp.max-tx", &str) == 1) {
+    if (SCConfGetNonNull("app-layer.protocols.smtp.max-tx", &str) == 1) {
         if (ParseSizeStringU64(str, &value) < 0) {
             SCLogWarning("max-tx value cannot be deduced: %s,"
                          " keeping default",
                     str);
         }
         smtp_config.max_tx = value;
+    }
+
+    smtp_config.max_rcpt_size = SMTP_DEFAULT_MAX_RCPT_SIZE;
+    if (SCConfGetNonNull("app-layer.protocols.smtp.max-rcpt-size", &str) == 1) {
+        uint32_t max_rcpt_size = 0;
+        if (ParseSizeStringU32(str, &max_rcpt_size) < 0) {
+            SCLogWarning("max-rcpt-size value cannot be deduced: %s,"
+                         " keeping default",
+                    str);
+        } else {
+            smtp_config.max_rcpt_size = max_rcpt_size;
+        }
+    }
+
+    smtp_config.max_rcpt = SMTP_DEFAULT_MAX_RCPT;
+    if (SCConfGetNonNull("app-layer.protocols.smtp.max-rcpt", &str) == 1) {
+        uint16_t max_rcpt = 0;
+        if (StringParseUint16(&max_rcpt, 10, 0, str) <= 0) {
+            SCLogWarning("max-rcpt value cannot be deduced: %s,"
+                         " keeping default",
+                    str);
+        } else {
+            smtp_config.max_rcpt = max_rcpt;
+        }
     }
 
     SCReturn;
@@ -478,7 +590,7 @@ static void SMTPSetEvent(SMTPState *s, uint8_t e)
 
 static SMTPTransaction *SMTPTransactionCreate(SMTPState *state)
 {
-    if (state->tx_cnt > smtp_config.max_tx) {
+    if (state->nb_live_tx >= smtp_config.max_tx) {
         return NULL;
     }
     SMTPTransaction *tx = SCCalloc(1, sizeof(*tx));
@@ -489,6 +601,34 @@ static SMTPTransaction *SMTPTransactionCreate(SMTPState *state)
     TAILQ_INIT(&tx->rcpt_to_list);
     tx->tx_data.file_tx = STREAM_TOSERVER; // can xfer files
     return tx;
+}
+
+static SMTPTransaction *SMTPStateGetTxById(SMTPState *state, uint64_t tx_id)
+{
+    SMTPTransaction *tx = NULL;
+    TAILQ_FOREACH (tx, &state->tx_list, next) {
+        if (tx->tx_id == tx_id) {
+            return tx;
+        }
+        if (tx->tx_id > tx_id) {
+            break;
+        }
+    }
+    return NULL;
+}
+
+static SMTPTransaction *SMTPGetReplyTx(SMTPState *state)
+{
+    if (state->cmds_idx >= state->cmds_cnt) {
+        return state->curr_tx;
+    }
+
+    /* a command with no owning tx, or whose tx is gone, must not resolve
+     * to another tx */
+    if (state->cmds_tx_ids[state->cmds_idx] == SMTP_NO_TX_ID) {
+        return NULL;
+    }
+    return SMTPStateGetTxById(state, state->cmds_tx_ids[state->cmds_idx]);
 }
 
 static void FlagDetectStateNewFile(SMTPTransaction *tx)
@@ -556,14 +696,15 @@ static AppLayerResult SMTPGetLine(Flow *f, StreamSlice *slice, SMTPState *state,
         } else if (direction == 1) {
             frame = AppLayerFrameNewByPointer(
                     f, slice, input->buf + input->consumed, -1, 1, SMTP_FRAME_RESPONSE_LINE);
-            if (frame != NULL && state->curr_tx) {
-                AppLayerFrameSetTxId(frame, state->curr_tx->tx_id);
+            SMTPTransaction *reply_tx = SMTPGetReplyTx(state);
+            if (frame != NULL && reply_tx != NULL) {
+                AppLayerFrameSetTxId(frame, reply_tx->tx_id);
             }
         }
     }
     SCLogDebug("frame %p", frame);
 
-    uint8_t *lf_idx = memchr(input->buf + input->consumed, 0x0a, input->len);
+    const uint8_t *lf_idx = memchr(input->buf + input->consumed, 0x0a, input->len);
     bool discard_till_lf = (direction == 0) ? state->discard_till_lf_ts : state->discard_till_lf_tc;
 
     if (lf_idx == NULL) {
@@ -621,7 +762,8 @@ static AppLayerResult SMTPGetLine(Flow *f, StreamSlice *slice, SMTPState *state,
     }
 }
 
-static int SMTPInsertCommandIntoCommandBuffer(uint8_t command, SMTPState *state)
+static int SMTPInsertCommandIntoCommandBuffer(
+        SMTPState *state, uint8_t command, const SMTPTransaction *tx)
 {
     SCEnter();
     void *ptmp;
@@ -636,11 +778,25 @@ static int SMTPInsertCommandIntoCommandBuffer(uint8_t command, SMTPState *state)
                          sizeof(uint8_t) * (state->cmds_buffer_len + increment));
         if (ptmp == NULL) {
             SCFree(state->cmds);
+            SCFree(state->cmds_tx_ids);
             state->cmds = NULL;
+            state->cmds_tx_ids = NULL;
             SCLogDebug("SCRealloc failure");
             return -1;
         }
         state->cmds = ptmp;
+
+        ptmp = SCRealloc(
+                state->cmds_tx_ids, sizeof(uint64_t) * (state->cmds_buffer_len + increment));
+        if (ptmp == NULL) {
+            SCFree(state->cmds);
+            SCFree(state->cmds_tx_ids);
+            state->cmds = NULL;
+            state->cmds_tx_ids = NULL;
+            SCLogDebug("SCRealloc failure");
+            return -1;
+        }
+        state->cmds_tx_ids = ptmp;
 
         state->cmds_buffer_len += increment;
     }
@@ -660,12 +816,13 @@ static int SMTPInsertCommandIntoCommandBuffer(uint8_t command, SMTPState *state)
     }
 
     state->cmds[state->cmds_cnt] = command;
+    state->cmds_tx_ids[state->cmds_cnt] = tx != NULL ? tx->tx_id : SMTP_NO_TX_ID;
     state->cmds_cnt++;
 
     return 0;
 }
 
-static int SMTPProcessCommandBDAT(SMTPState *state, const SMTPLine *line)
+static int SMTPProcessCommandBDAT(SMTPState *state, SMTPTransaction *tx, const SMTPLine *line)
 {
     SCEnter();
 
@@ -677,6 +834,9 @@ static int SMTPProcessCommandBDAT(SMTPState *state, const SMTPLine *line)
         SCReturnInt(-1);
     } else if (state->bdat_chunk_idx == state->bdat_chunk_len) {
         state->parser_state &= ~SMTP_PARSER_STATE_COMMAND_DATA_MODE;
+        if (state->current_command == SMTP_COMMAND_BDAT_LAST) {
+            SMTPTransactionCompleteTS(tx);
+        }
     }
 
     SCReturnInt(0);
@@ -712,13 +872,30 @@ static void SetMimeEvents(SMTPState *state, uint32_t events)
     if (events & MIME_ANOM_LONG_FILENAME) {
         SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_LONG_FILENAME);
     }
+    if (events & MIME_ANOM_MAX_HEADERS) {
+        SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_MAX_HEADERS);
+    }
+    if (events & MIME_ANOM_MAX_URLS) {
+        SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_MAX_URLS);
+    }
+    if (events & MIME_ANOM_MAX_BOUNDARIES) {
+        SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_MAX_BOUNDARIES);
+    }
+    if (events & MIME_ANOM_MAX_ATTACHMENTS) {
+        SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_MAX_ATTACHMENTS);
+    }
+    if (events & MIME_ANOM_TRUNCATED_HEADER_VALUE) {
+        SMTPSetEvent(state, SMTP_DECODER_EVENT_MIME_TRUNCATED_HEADER_VALUE);
+    }
 }
 
-static inline void SMTPTransactionComplete(SMTPState *state)
+static inline void SMTPTransactionComplete(SMTPTransaction *tx)
 {
-    DEBUG_VALIDATE_BUG_ON(state->curr_tx == NULL);
-    if (state->curr_tx)
-        state->curr_tx->done = true;
+    DEBUG_VALIDATE_BUG_ON(tx == NULL);
+    if (tx) {
+        SMTPSetProgressTS(tx, SMTP_REQUEST_COMPLETE);
+        SMTPSetProgressTC(tx, SMTP_RESPONSE_COMPLETE);
+    }
 }
 
 /**
@@ -743,20 +920,23 @@ static int SMTPProcessCommandDATA(
          * acknowledged with a reply.  We insert a dummy command to
          * the command buffer to be used by the reply handler to match
          * the reply received */
-        SMTPInsertCommandIntoCommandBuffer(SMTP_COMMAND_DATA_MODE, state);
+        SMTPInsertCommandIntoCommandBuffer(state, SMTP_COMMAND_DATA_MODE, tx);
         if (smtp_config.raw_extraction) {
             /* we use this as the signal that message data is complete. */
             FileCloseFile(&tx->files_ts, &smtp_config.sbcfg, NULL, 0, 0);
         } else if (smtp_config.decode_mime && tx->mime_state != NULL) {
-            /* Complete parsing task */
-            SCSmtpMimeComplete(tx->mime_state);
+            /* Complete parsing task. The last line the decoder produced may
+             * end without a newline, so the completion read can still drop a
+             * URL: its events are raised here like the per-line ones. */
+            uint32_t events = 0;
+            SCSmtpMimeComplete(tx->mime_state, &events);
+            SetMimeEvents(state, events);
             if (tx->files_ts.tail && tx->files_ts.tail->state == FILE_STATE_OPENED) {
                 FileCloseFile(&tx->files_ts, &smtp_config.sbcfg, NULL, 0,
                         FileFlowToFlags(f, STREAM_TOSERVER));
             }
         }
-        SMTPTransactionComplete(state);
-        SCLogDebug("marked tx as done");
+        SMTPTransactionCompleteTS(tx);
     } else if (smtp_config.raw_extraction) {
         // message not over, store the line. This is a substitution of
         // ProcessDataChunk
@@ -803,8 +983,9 @@ static int SMTPProcessCommandDATA(
                                 state->file_track_id++, filename, filename_len, NULL, 0,
                                 flags) != 0) {
                         SCLogDebug("FileOpenFile() failed");
+                    } else {
+                        SMTPNewFile(state->curr_tx, tx->files_ts.tail);
                     }
-                    SMTPNewFile(state->curr_tx, tx->files_ts.tail);
                     break;
                 case MimeSmtpFileChunk:
                     // rust already run FileAppendData
@@ -853,8 +1034,7 @@ static int SMTPProcessCommandDATA(
 
 static inline bool IsReplyToCommand(const SMTPState *state, const uint8_t cmd)
 {
-    return (state->cmds_idx < state->cmds_buffer_len &&
-            state->cmds[state->cmds_idx] == cmd);
+    return (state->cmds_idx < state->cmds_cnt && state->cmds[state->cmds_idx] == cmd);
 }
 
 static int SMTPProcessReply(
@@ -867,8 +1047,9 @@ static int SMTPProcessReply(
         return 0; // to continue processing further
     }
 
-    if (state->curr_tx) {
-        state->curr_tx->tx_data.updated_tc = true;
+    SMTPTransaction *reply_tx = SMTPGetReplyTx(state);
+    if (reply_tx != NULL) {
+        reply_tx->tx_data.updated_tc = true;
     }
     /* the reply code has to contain at least 3 bytes, to hold the 3 digit
      * reply code */
@@ -939,8 +1120,8 @@ static int SMTPProcessReply(
             if (!SCAppLayerRequestProtocolTLSUpgrade(f)) {
                 SMTPSetEvent(state, SMTP_DECODER_EVENT_FAILED_PROTOCOL_CHANGE);
             }
-            if (state->curr_tx) {
-                SMTPTransactionComplete(state);
+            if (reply_tx) {
+                SMTPTransactionComplete(reply_tx);
             }
         } else {
             /* decoder event */
@@ -948,6 +1129,7 @@ static int SMTPProcessReply(
         }
     } else if (IsReplyToCommand(state, SMTP_COMMAND_DATA)) {
         if (reply_code == SMTP_REPLY_354) {
+            SMTPSetProgressTC(reply_tx, SMTP_RESPONSE_DATA);
             /* Next comes the mail for the DATA command in toserver direction */
             state->parser_state |= SMTP_PARSER_STATE_COMMAND_DATA_MODE;
         } else {
@@ -958,10 +1140,37 @@ static int SMTPProcessReply(
             }
             SMTPSetEvent(state, SMTP_DECODER_EVENT_DATA_COMMAND_REJECTED);
         }
+    } else if (IsReplyToCommand(state, SMTP_COMMAND_BDAT)) {
+        if ((state->parser_state & SMTP_PARSER_STATE_COMMAND_DATA_MODE) &&
+                state->current_command == SMTP_COMMAND_BDAT &&
+                state->cmds_idx + 1 == state->cmds_cnt) {
+            // The server replied before receiving the entire chunk.
+            state->parser_state &= ~SMTP_PARSER_STATE_COMMAND_DATA_MODE;
+        }
+        SMTPSetProgressTC(reply_tx, SMTP_RESPONSE_DATA);
+    } else if (IsReplyToCommand(state, SMTP_COMMAND_BDAT_LAST)) {
+        if ((state->parser_state & SMTP_PARSER_STATE_COMMAND_DATA_MODE) &&
+                state->current_command == SMTP_COMMAND_BDAT_LAST &&
+                state->cmds_idx + 1 == state->cmds_cnt) {
+            // The server replied before receiving the entire chunk.
+            state->parser_state &= ~SMTP_PARSER_STATE_COMMAND_DATA_MODE;
+        }
+        if (reply_tx && !(state->parser_state & SMTP_PARSER_STATE_PARSING_MULTILINE_REPLY)) {
+            SMTPTransactionCompleteTC(reply_tx);
+        }
+    } else if (IsReplyToCommand(state, SMTP_COMMAND_DATA_MODE)) {
+        if (reply_tx && !(state->parser_state & SMTP_PARSER_STATE_PARSING_MULTILINE_REPLY)) {
+            SMTPTransactionCompleteTC(reply_tx);
+        }
     } else if (IsReplyToCommand(state, SMTP_COMMAND_RSET)) {
-        if (reply_code == SMTP_REPLY_250 && state->curr_tx &&
+        if (reply_code == SMTP_REPLY_250 && reply_tx &&
                 !(state->parser_state & SMTP_PARSER_STATE_PARSING_MULTILINE_REPLY)) {
-            SMTPTransactionComplete(state);
+            SMTPTransactionComplete(reply_tx);
+        }
+    } else if (IsReplyToCommand(state, SMTP_COMMAND_QUIT)) {
+        if (reply_code == SMTP_REPLY_221 && reply_tx &&
+                !(state->parser_state & SMTP_PARSER_STATE_PARSING_MULTILINE_REPLY)) {
+            SMTPTransactionComplete(reply_tx);
         }
     } else {
         /* we don't care for any other command for now */
@@ -990,9 +1199,11 @@ static int SMTPProcessReply(
     return 0;
 }
 
-static int SMTPParseCommandBDAT(SMTPState *state, const SMTPLine *line)
+static int SMTPParseCommandBDAT(SMTPState *state, const SMTPLine *line, bool *last)
 {
     SCEnter();
+
+    *last = false;
 
     int i = 4;
     while (i < line->len) {
@@ -1017,8 +1228,23 @@ static int SMTPParseCommandBDAT(SMTPState *state, const SMTPLine *line)
     }
     memcpy(strbuf, line->buf + i, len);
     strbuf[len] = '\0';
-    if (ByteExtractStringUint32(&state->bdat_chunk_len, 10, 0, strbuf) < 0) {
+    int parsed = ByteExtractStringUint32(&state->bdat_chunk_len, 10, 0, strbuf);
+    if (parsed < 0) {
         /* decoder event */
+        return -1;
+    }
+    state->bdat_chunk_idx = 0;
+
+    i += parsed;
+    if (i < line->len && line->buf[i] != ' ') {
+        return -1;
+    }
+    while (i < line->len && line->buf[i] == ' ') {
+        i++;
+    }
+    if (line->len - i == 4 && SCMemcmpLowercase("last", line->buf + i, 4) == 0) {
+        *last = true;
+    } else if (i != line->len) {
         return -1;
     }
 
@@ -1086,12 +1312,32 @@ static int SMTPParseCommandRCPTTO(SMTPState *state, const SMTPLine *line)
     uint8_t *rcptto;
     uint16_t rcptto_len;
 
+    if (state->curr_tx->rcpt_to_limit_reached) {
+        return 0;
+    }
+
     if (SMTPParseCommandWithParam(state, line, 7, &rcptto, &rcptto_len) == 0) {
+        const uint32_t size = SMTPStringSize(rcptto_len);
+        int event = -1;
+        if (smtp_config.max_rcpt > 0 && state->rcpt_to_cnt >= smtp_config.max_rcpt) {
+            event = SMTP_DECODER_EVENT_TOO_MANY_RECIPIENTS;
+        } else if (smtp_config.max_rcpt_size > 0 &&
+                   size > smtp_config.max_rcpt_size - state->rcpt_to_size) {
+            event = SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED;
+        }
+        if (event >= 0) {
+            SCFree(rcptto);
+            state->curr_tx->rcpt_to_limit_reached = true;
+            SMTPSetEvent(state, (uint8_t)event);
+            return 0;
+        }
         SMTPString *rcptto_str = SMTPStringAlloc();
         if (rcptto_str) {
             rcptto_str->str = rcptto;
             rcptto_str->len = rcptto_len;
             TAILQ_INSERT_TAIL(&state->curr_tx->rcpt_to_list, rcptto_str, next);
+            state->rcpt_to_size += size;
+            state->rcpt_to_cnt++;
         } else {
             SCFree(rcptto);
             return -1;
@@ -1159,12 +1405,15 @@ static int SMTPProcessRequest(
     if (line->len == 0 && line->delim_len == 0) {
         return 0;
     }
-    if (state->curr_tx == NULL || (state->curr_tx->done && !NoNewTx(state, line))) {
+    const bool no_new_tx = NoNewTx(state, line);
+    if ((state->curr_tx == NULL && (state->tx_cnt == 0 || !no_new_tx)) ||
+            (SMTPTransactionRequestIsComplete(state->curr_tx) && !no_new_tx)) {
         tx = SMTPTransactionCreate(state);
         if (tx == NULL)
             return -1;
         state->curr_tx = tx;
         TAILQ_INSERT_TAIL(&state->tx_list, tx, next);
+        state->nb_live_tx++;
         tx->tx_id = state->tx_cnt++;
 
         /* keep track of the start of the tx */
@@ -1175,7 +1424,9 @@ static int SMTPProcessRequest(
     if (frame != NULL && state->curr_tx) {
         AppLayerFrameSetTxId(frame, state->curr_tx->tx_id);
     }
-    tx->tx_data.updated_ts = true;
+    if (tx != NULL) {
+        tx->tx_data.updated_ts = true;
+    }
 
     state->toserver_data_count += (line->len + line->delim_len);
 
@@ -1189,10 +1440,17 @@ static int SMTPProcessRequest(
         int r = 0;
         SCAppLayerParserTriggerRawStreamInspection(f, STREAM_TOSERVER);
 
-        if (line->len >= 8 && SCMemcmpLowercase("starttls", line->buf, 8) == 0) {
+        if (tx == NULL) {
+            DEBUG_VALIDATE_BUG_ON(!no_new_tx);
+            const bool is_rset = SCMemcmpLowercase("rset", line->buf, 4) == 0;
+            if (is_rset)
+                state->bdat_chunk_idx = 0;
+            state->current_command = is_rset ? SMTP_COMMAND_RSET : SMTP_COMMAND_QUIT;
+        } else if (line->len >= 8 && SCMemcmpLowercase("starttls", line->buf, 8) == 0) {
             state->current_command = SMTP_COMMAND_STARTTLS;
         } else if (line->len >= 4 && SCMemcmpLowercase("data", line->buf, 4) == 0) {
             state->current_command = SMTP_COMMAND_DATA;
+            SMTPSetProgressTS(tx, SMTP_REQUEST_DATA);
             if (state->curr_tx->is_data) {
                 // We did not receive a confirmation from server
                 // And now client sends a next DATA
@@ -1228,19 +1486,43 @@ static int SMTPProcessRequest(
                 state->parser_state |= SMTP_PARSER_STATE_COMMAND_DATA_MODE;
             }
         } else if (line->len >= 4 && SCMemcmpLowercase("bdat", line->buf, 4) == 0) {
-            r = SMTPParseCommandBDAT(state, line);
+            bool last = false;
+            r = SMTPParseCommandBDAT(state, line, &last);
             if (r == -1) {
-                SCReturnInt(-1);
+                /* Invalid BDAT syntax is recoverable: the server rejects the
+                 * command and the session continues. */
+                SMTPSetEvent(state, SMTP_DECODER_EVENT_INVALID_BDAT);
+                state->current_command = SMTP_COMMAND_OTHER_CMD;
+                r = 0;
+            } else {
+                state->current_command = last ? SMTP_COMMAND_BDAT_LAST : SMTP_COMMAND_BDAT;
+                SMTPSetProgressTS(tx, SMTP_REQUEST_DATA);
+                if (state->bdat_chunk_len > 0) {
+                    state->parser_state |= SMTP_PARSER_STATE_COMMAND_DATA_MODE;
+                } else if (last) {
+                    SMTPTransactionCompleteTS(tx);
+                }
             }
-            state->current_command = SMTP_COMMAND_BDAT;
-            state->parser_state |= SMTP_PARSER_STATE_COMMAND_DATA_MODE;
         } else if (line->len >= 4 && ((SCMemcmpLowercase("helo", line->buf, 4) == 0) ||
                                              SCMemcmpLowercase("ehlo", line->buf, 4) == 0)) {
             r = SMTPParseCommandHELO(state, line);
             if (r == -1) {
                 SCReturnInt(-1);
             }
-            state->current_command = SMTP_COMMAND_OTHER_CMD;
+            if (state->curr_tx->mail_from != NULL || !TAILQ_EMPTY(&state->curr_tx->rcpt_to_list) ||
+                    state->curr_tx->rcpt_to_limit_reached ||
+                    state->curr_tx->progress_ts != SMTP_REQUEST_STARTED) {
+                /* Mid-session HELO/EHLO resets the state as if a RSET
+                 * had been issued (RFC 5321 4.1.4). The progress check
+                 * catches a transaction with no envelope but an attempted
+                 * DATA or BDAT, such as a rejected envelope-less DATA. The
+                 * limit check catches a transaction whose only recipient
+                 * was not stored. */
+                state->bdat_chunk_idx = 0;
+                state->current_command = SMTP_COMMAND_RSET;
+            } else {
+                state->current_command = SMTP_COMMAND_OTHER_CMD;
+            }
         } else if (line->len >= 9 && SCMemcmpLowercase("mail from", line->buf, 9) == 0) {
             r = SMTPParseCommandMAILFROM(state, line);
             if (r == -1) {
@@ -1257,13 +1539,15 @@ static int SMTPProcessRequest(
             // Resets chunk index in case of connection reuse
             state->bdat_chunk_idx = 0;
             state->current_command = SMTP_COMMAND_RSET;
+        } else if (line->len >= 4 && SCMemcmpLowercase("quit", line->buf, 4) == 0) {
+            state->current_command = SMTP_COMMAND_QUIT;
         } else {
             state->current_command = SMTP_COMMAND_OTHER_CMD;
         }
 
         /* Every command is inserted into a command buffer, to be matched
          * against reply(ies) sent by the server */
-        if (SMTPInsertCommandIntoCommandBuffer(state->current_command, state) == -1) {
+        if (SMTPInsertCommandIntoCommandBuffer(state, state->current_command, tx) == -1) {
             SCReturnInt(-1);
         }
 
@@ -1275,7 +1559,8 @@ static int SMTPProcessRequest(
             return SMTPProcessCommandDATA(state, tx, f, line);
 
         case SMTP_COMMAND_BDAT:
-            return SMTPProcessCommandBDAT(state, line);
+        case SMTP_COMMAND_BDAT_LAST:
+            return SMTPProcessCommandBDAT(state, tx, line);
 
         default:
             /* we have nothing to do with any other command at this instant.
@@ -1293,16 +1578,37 @@ static inline void ResetLine(SMTPLine *line)
     }
 }
 
+static int SMTPPreProcessCommandBDAT(
+        SMTPState *state, Flow *f, StreamSlice *slice, SMTPInput *input, SMTPLine *line)
+{
+    if (state->bdat_chunk_idx >= state->bdat_chunk_len) {
+        /* The BDAT chunk is already complete; data mode was set by another
+         * command, such as a pipelined DATA reply. Leave data mode and let
+         * the line parser handle the input as a new command. */
+        state->parser_state &= ~SMTP_PARSER_STATE_COMMAND_DATA_MODE;
+        return 1;
+    }
+    uint32_t remaining = state->bdat_chunk_len - state->bdat_chunk_idx;
+    uint32_t consumed = MIN((uint32_t)input->len, remaining);
+    line->buf = input->buf + input->consumed;
+    line->len = consumed;
+    input->consumed += consumed;
+    input->len -= consumed;
+    int ret = SMTPProcessRequest(state, f, input, line, slice);
+    ResetLine(line);
+    return ret;
+}
+
 /*
- * @brief Pre Process the data that comes in DATA mode.
+ * @brief Pre-process command data.
  *
- * If currently, the command that is being processed is DATA, whatever data
- * comes as a part of it must be handled by this function. This is because
- * there should be no char limit imposition on the line arriving in the DATA
- * mode. Such limits are in place for any lines passed to the GetLine function
- * and the lines are capped there at SMTP_LINE_BUFFER_LIMIT.
- * One such limit in DATA mode may lead to file data or parts of e-mail being
- * truncated if the line were too long.
+ * If the command being processed is DATA, its data must be handled by this
+ * function so the line limit used by GetLine is not applied. GetLine caps lines
+ * at SMTP_LINE_BUFFER_LIMIT, which could truncate file data or parts of an
+ * e-mail if a line were too long.
+ *
+ * BDAT data is octet-counted and must be consumed only up to the declared chunk
+ * boundary.
  *
  * @param state  Pointer to the current SMTPState
  * @param f      Pointer to the current Flow
@@ -1319,6 +1625,11 @@ static int SMTPPreProcessCommands(
     DEBUG_VALIDATE_BUG_ON((state->parser_state & SMTP_PARSER_STATE_COMMAND_DATA_MODE) == 0);
     DEBUG_VALIDATE_BUG_ON(line->len != 0);
     DEBUG_VALIDATE_BUG_ON(line->delim_len != 0);
+
+    if (state->current_command == SMTP_COMMAND_BDAT ||
+            state->current_command == SMTP_COMMAND_BDAT_LAST) {
+        return SMTPPreProcessCommandBDAT(state, f, slice, input, line);
+    }
 
     /* fall back to strict line parsing for mime header parsing */
     if (state->curr_tx && state->curr_tx->mime_state &&
@@ -1411,7 +1722,8 @@ static AppLayerResult SMTPParse(uint8_t direction, Flow *f, SMTPState *state,
     /* toserver */
     if (direction == 0) {
         if (((state->current_command == SMTP_COMMAND_DATA) ||
-                    (state->current_command == SMTP_COMMAND_BDAT)) &&
+                    (state->current_command == SMTP_COMMAND_BDAT) ||
+                    (state->current_command == SMTP_COMMAND_BDAT_LAST)) &&
                 (state->parser_state & SMTP_PARSER_STATE_COMMAND_DATA_MODE)) {
             int ret = SMTPPreProcessCommands(state, f, &stream_slice, &input, &line);
             DEBUG_VALIDATE_BUG_ON(ret != 0 && ret != -1 && ret != 1);
@@ -1438,11 +1750,15 @@ static AppLayerResult SMTPParse(uint8_t direction, Flow *f, SMTPState *state,
              * wherever it had to be */
             ResetLine(&line);
 
-            /* If DATA mode was entered in the middle of input parsing, exempt it from GetLine as we
-             * don't want input limits to be exercised on DATA data. Here, SMTPPreProcessCommands
-             * should either consume all the data or return in case it encounters another boundary.
-             * In case of another boundary, the control should be passed to SMTPGetLine */
-            if ((input.len > 0) && (state->current_command == SMTP_COMMAND_DATA) &&
+            /* If command data mode was entered in the middle of input parsing, first pass it to
+             * SMTPPreProcessCommands so input limits are not applied to DATA bodies and BDAT data
+             * is not consumed past its chunk boundary. SMTPPreProcessCommands should either
+             * consume all remaining input or stop at a MIME or BDAT chunk boundary, after which
+             * control is passed to SMTPGetLine. */
+            if ((input.len > 0) &&
+                    ((state->current_command == SMTP_COMMAND_DATA) ||
+                            (state->current_command == SMTP_COMMAND_BDAT) ||
+                            (state->current_command == SMTP_COMMAND_BDAT_LAST)) &&
                     (state->parser_state & SMTP_PARSER_STATE_COMMAND_DATA_MODE)) {
                 int ret = SMTPPreProcessCommands(state, f, &stream_slice, &input, &line);
                 DEBUG_VALIDATE_BUG_ON(ret != 0 && ret != -1 && ret != 1);
@@ -1513,6 +1829,12 @@ void *SMTPStateAlloc(void *orig_state, AppProto proto_orig)
         SCFree(smtp_state);
         return NULL;
     }
+    smtp_state->cmds_tx_ids = SCMalloc(sizeof(uint64_t) * SMTP_COMMAND_BUFFER_STEPS);
+    if (smtp_state->cmds_tx_ids == NULL) {
+        SCFree(smtp_state->cmds);
+        SCFree(smtp_state);
+        return NULL;
+    }
     smtp_state->cmds_buffer_len = SMTP_COMMAND_BUFFER_STEPS;
 
     TAILQ_INIT(&smtp_state->tx_list);
@@ -1556,7 +1878,7 @@ static void *SMTPLocalStorageAlloc(void)
     if (unlikely(td->smtp_mpm_thread_ctx == NULL)) {
         exit(EXIT_FAILURE);
     }
-    MpmInitThreadCtx(td->smtp_mpm_thread_ctx, SMTP_MPM);
+    MpmInitThreadCtx(td->smtp_mpm_thread_ctx, smtp_mpm_ctx, SMTP_MPM);
     return td;
 }
 
@@ -1592,6 +1914,8 @@ static void SMTPTransactionFree(SMTPTransaction *tx, SMTPState *state)
     SMTPString *str = NULL;
     while ((str = TAILQ_FIRST(&tx->rcpt_to_list))) {
         TAILQ_REMOVE(&tx->rcpt_to_list, str, next);
+        state->rcpt_to_size -= SMTPStringSize(str->len);
+        state->rcpt_to_cnt--;
         SMTPStringFree(str);
     }
     FileContainerRecycle(&tx->files_ts, &smtp_config.sbcfg);
@@ -1609,6 +1933,9 @@ static void SMTPStateFree(void *p)
 
     if (smtp_state->cmds != NULL) {
         SCFree(smtp_state->cmds);
+    }
+    if (smtp_state->cmds_tx_ids != NULL) {
+        SCFree(smtp_state->cmds_tx_ids);
     }
 
     if (smtp_state->helo) {
@@ -1768,6 +2095,7 @@ static void SMTPStateTransactionFree (void *state, uint64_t tx_id)
         if (tx == smtp_state->curr_tx)
             smtp_state->curr_tx = NULL;
         TAILQ_REMOVE(&smtp_state->tx_list, tx, next);
+        smtp_state->nb_live_tx--;
         SMTPTransactionFree(tx, state);
         break;
     }
@@ -1809,7 +2137,10 @@ static void *SMTPStateGetTx(void *state, uint64_t id)
 static int SMTPStateGetAlstateProgress(void *vtx, uint8_t direction)
 {
     SMTPTransaction *tx = vtx;
-    return tx->done;
+    if (direction & STREAM_TOSERVER) {
+        return tx->progress_ts;
+    }
+    return tx->progress_tc;
 }
 
 static AppLayerGetFileState SMTPGetTxFiles(void *txv, uint8_t direction)
@@ -1912,9 +2243,12 @@ void RegisterSMTPParsers(void)
         AppLayerParserRegisterGetTxIterator(IPPROTO_TCP, ALPROTO_SMTP, SMTPGetTxIterator);
         AppLayerParserRegisterTxDataFunc(IPPROTO_TCP, ALPROTO_SMTP, SMTPGetTxData);
         AppLayerParserRegisterStateDataFunc(IPPROTO_TCP, ALPROTO_SMTP, SMTPGetStateData);
-        AppLayerParserRegisterStateProgressCompletionStatus(ALPROTO_SMTP, 1, 1);
+        AppLayerParserRegisterStateProgressCompletionStatus(
+                ALPROTO_SMTP, SMTP_REQUEST_COMPLETE, SMTP_RESPONSE_COMPLETE);
         AppLayerParserRegisterGetFrameFuncs(
                 IPPROTO_TCP, ALPROTO_SMTP, SMTPGetFrameIdByName, SMTPGetFrameNameById);
+        AppLayerParserRegisterGetStateFuncs(
+                IPPROTO_TCP, ALPROTO_SMTP, SMTPStateGetStateIdByName, SMTPStateGetStateNameById);
     } else {
         SCLogInfo("Parser disabled for %s protocol. Protocol detection still on.", proto_name);
     }
@@ -1940,6 +2274,14 @@ void SMTPParserCleanup(void)
 
 #ifdef UNITTESTS
 #include "detect-engine-alert.h"
+#include "counters.h"
+#include "decode.h"
+#include "detect-engine.h"
+#include "detect-engine-build.h"
+#include "detect-parse.h"
+#include "flow-util.h"
+#include "stream-tcp.h"
+#include "suricata.h"
 
 static void SMTPTestInitConfig(void)
 {
@@ -1948,6 +2290,8 @@ static void SMTPTestInitConfig(void)
     smtp_config.content_inspect_min_size = FILEDATA_CONTENT_INSPECT_MIN_SIZE;
 
     smtp_config.max_tx = SMTP_DEFAULT_MAX_TX;
+    smtp_config.max_rcpt_size = SMTP_DEFAULT_MAX_RCPT_SIZE;
+    smtp_config.max_rcpt = SMTP_DEFAULT_MAX_RCPT;
 
     smtp_config.sbcfg.buf_size = FILEDATA_CONTENT_INSPECT_WINDOW;
 }
@@ -2727,7 +3071,7 @@ static int SMTPParserTest02(void)
         goto end;
     }
     if (smtp_state->cmds_cnt != 1 || smtp_state->cmds_idx != 0 ||
-            smtp_state->cmds[0] != SMTP_COMMAND_OTHER_CMD ||
+            smtp_state->cmds[0] != SMTP_COMMAND_QUIT ||
             smtp_state->parser_state != SMTP_PARSER_STATE_FIRST_REPLY_SEEN) {
         printf("smtp parser in inconsistent state\n");
         goto end;
@@ -3209,7 +3553,7 @@ static int SMTPParserTest05(void)
         goto end;
     }
     if (smtp_state->cmds_cnt != 1 || smtp_state->cmds_idx != 0 ||
-            smtp_state->cmds[0] != SMTP_COMMAND_OTHER_CMD ||
+            smtp_state->cmds[0] != SMTP_COMMAND_QUIT ||
             smtp_state->parser_state !=
                     (SMTP_PARSER_STATE_FIRST_REPLY_SEEN | SMTP_PARSER_STATE_PIPELINING_SERVER)) {
         printf("smtp parser in inconsistent state\n");
@@ -4227,7 +4571,7 @@ static int SMTPParserTest14(void)
         goto end;
     }
     if (smtp_state->cmds_cnt != 1 || smtp_state->cmds_idx != 0 ||
-            smtp_state->cmds[0] != SMTP_COMMAND_OTHER_CMD ||
+            smtp_state->cmds[0] != SMTP_COMMAND_QUIT ||
             smtp_state->parser_state != SMTP_PARSER_STATE_FIRST_REPLY_SEEN) {
         printf("smtp parser in inconsistent state l.%d\n", __LINE__);
         goto end;
@@ -4254,6 +4598,199 @@ end:
     StreamTcpFreeConfig(true);
     return result;
 }
+
+static SMTPTransaction *SMTPTestNewTx(SMTPState *state)
+{
+    SMTPTransaction *tx = SMTPTransactionCreate(state);
+    if (tx == NULL) {
+        return NULL;
+    }
+    tx->tx_id = state->tx_cnt++;
+    TAILQ_INSERT_TAIL(&state->tx_list, tx, next);
+    state->nb_live_tx++;
+    state->curr_tx = tx;
+    return tx;
+}
+
+static int SMTPTestRcptCount(const SMTPTransaction *tx)
+{
+    int cnt = 0;
+    const SMTPString *str = NULL;
+    TAILQ_FOREACH (str, &tx->rcpt_to_list, next) {
+        cnt++;
+    }
+    return cnt;
+}
+
+/**
+ * \test The recipient limit covers all live transactions of a flow, and
+ *       freeing a transaction returns its share.
+ */
+static int SMTPParserTest15(void)
+{
+    SMTPTestInitConfig();
+
+    const char *cmd = "RCPT TO:<a@b.c>";
+    const SMTPLine line = {
+        .buf = (const uint8_t *)cmd, .len = (int32_t)strlen(cmd), .delim_len = 2, .lf_found = true
+    };
+    const uint32_t one = SMTPStringSize((uint16_t)strlen("<a@b.c>"));
+    smtp_config.max_rcpt_size = 2 * one;
+
+    SMTPState *state = SMTPStateAlloc(NULL, ALPROTO_UNKNOWN);
+    FAIL_IF_NULL(state);
+
+    /* the third recipient does not fit: it's not stored and the event is set */
+    SMTPTransaction *tx0 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF(tx0->rcpt_to_limit_reached);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx0) == 2);
+    FAIL_IF_NOT(state->rcpt_to_size == 2 * one);
+    FAIL_IF_NOT(tx0->rcpt_to_limit_reached);
+    /* set once for the transaction, not for each recipient left out */
+    FAIL_IF_NULL(tx0->tx_data.events);
+    FAIL_IF_NOT(tx0->tx_data.events->cnt == 1);
+    FAIL_IF_NOT(tx0->tx_data.events->events[0] == SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED);
+
+    /* a second live transaction shares the limit with the first */
+    SMTPTransaction *tx1 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx1);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx1) == 0);
+    FAIL_IF_NOT(tx1->rcpt_to_limit_reached);
+
+    /* freeing the first transaction returns its share to a later one */
+    SMTPStateTransactionFree(state, tx0->tx_id);
+    FAIL_IF_NOT(state->rcpt_to_size == 0);
+    SMTPTransaction *tx2 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx2);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx2) == 1);
+    FAIL_IF(tx2->rcpt_to_limit_reached);
+
+    /* 0 removes the limit */
+    smtp_config.max_rcpt_size = 0;
+    for (int i = 0; i < 8; i++) {
+        FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    }
+    FAIL_IF_NOT(SMTPTestRcptCount(tx2) == 9);
+    FAIL_IF(tx2->rcpt_to_limit_reached);
+
+    SMTPStateFree(state);
+    SMTPTestInitConfig();
+    PASS;
+}
+
+/**
+ * \test The recipient count limit covers all live transactions of a flow,
+ *       freeing a transaction returns its count, and 0 removes the limit.
+ */
+static int SMTPParserTest16(void)
+{
+    SMTPTestInitConfig();
+
+    const char *cmd = "RCPT TO:<a@b.c>";
+    const SMTPLine line = {
+        .buf = (const uint8_t *)cmd, .len = (int32_t)strlen(cmd), .delim_len = 2, .lf_found = true
+    };
+    smtp_config.max_rcpt = 2;
+    smtp_config.max_rcpt_size = 0;
+
+    SMTPState *state = SMTPStateAlloc(NULL, ALPROTO_UNKNOWN);
+    FAIL_IF_NULL(state);
+
+    /* the third recipient is over the count: it's not stored and the event is set */
+    SMTPTransaction *tx0 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF(tx0->rcpt_to_limit_reached);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx0) == 2);
+    FAIL_IF_NOT(state->rcpt_to_cnt == 2);
+    FAIL_IF_NOT(tx0->rcpt_to_limit_reached);
+    FAIL_IF_NULL(tx0->tx_data.events);
+    FAIL_IF_NOT(tx0->tx_data.events->cnt == 1);
+    FAIL_IF_NOT(tx0->tx_data.events->events[0] == SMTP_DECODER_EVENT_TOO_MANY_RECIPIENTS);
+
+    /* a second live transaction shares the count with the first */
+    SMTPTransaction *tx1 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx1);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx1) == 0);
+    FAIL_IF_NOT(tx1->rcpt_to_limit_reached);
+
+    /* freeing the first transaction returns its count to a later one */
+    SMTPStateTransactionFree(state, tx0->tx_id);
+    FAIL_IF_NOT(state->rcpt_to_cnt == 0);
+    SMTPTransaction *tx2 = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx2);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx2) == 2);
+    FAIL_IF(tx2->rcpt_to_limit_reached);
+
+    /* 0 removes the limit */
+    smtp_config.max_rcpt = 0;
+    for (int i = 0; i < 8; i++) {
+        FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &line) == 0);
+    }
+    FAIL_IF_NOT(SMTPTestRcptCount(tx2) == 10);
+    FAIL_IF(tx2->rcpt_to_limit_reached);
+
+    SMTPStateFree(state);
+    SMTPTestInitConfig();
+    PASS;
+}
+
+/**
+ * \test Once a recipient does not fit, later recipients of the same
+ *       transaction are not stored, even ones that would fit.
+ */
+static int SMTPParserTest17(void)
+{
+    SMTPTestInitConfig();
+
+    const char *small_cmd = "RCPT TO:<a@b.c>";
+    const char *large_cmd = "RCPT TO:<aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@b.c>";
+    const SMTPLine small = { .buf = (const uint8_t *)small_cmd,
+        .len = (int32_t)strlen(small_cmd),
+        .delim_len = 2,
+        .lf_found = true };
+    const SMTPLine large = { .buf = (const uint8_t *)large_cmd,
+        .len = (int32_t)strlen(large_cmd),
+        .delim_len = 2,
+        .lf_found = true };
+    const uint32_t one = SMTPStringSize((uint16_t)strlen("<a@b.c>"));
+    smtp_config.max_rcpt_size = 2 * one;
+    smtp_config.max_rcpt = 0;
+
+    SMTPState *state = SMTPStateAlloc(NULL, ALPROTO_UNKNOWN);
+    FAIL_IF_NULL(state);
+    SMTPTransaction *tx = SMTPTestNewTx(state);
+    FAIL_IF_NULL(tx);
+
+    /* the small recipient fits, the large one does not */
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &small) == 0);
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &large) == 0);
+    FAIL_IF_NOT(tx->rcpt_to_limit_reached);
+    /* room is left for another small recipient, but it is not stored */
+    FAIL_IF_NOT(SMTPParseCommandRCPTTO(state, &small) == 0);
+    FAIL_IF_NOT(SMTPTestRcptCount(tx) == 1);
+    FAIL_IF_NOT(state->rcpt_to_size == one);
+    FAIL_IF_NULL(tx->tx_data.events);
+    FAIL_IF_NOT(tx->tx_data.events->cnt == 1);
+    FAIL_IF_NOT(tx->tx_data.events->events[0] == SMTP_DECODER_EVENT_MAX_RCPT_SIZE_EXCEEDED);
+
+    SMTPStateFree(state);
+    SMTPTestInitConfig();
+    PASS;
+}
+
 #endif /* UNITTESTS */
 
 void SMTPParserRegisterTests(void)
@@ -4268,5 +4805,8 @@ void SMTPParserRegisterTests(void)
     UtRegisterTest("SMTPParserTest12", SMTPParserTest12);
     UtRegisterTest("SMTPParserTest13", SMTPParserTest13);
     UtRegisterTest("SMTPParserTest14", SMTPParserTest14);
+    UtRegisterTest("SMTPParserTest15", SMTPParserTest15);
+    UtRegisterTest("SMTPParserTest16", SMTPParserTest16);
+    UtRegisterTest("SMTPParserTest17", SMTPParserTest17);
 #endif /* UNITTESTS */
 }

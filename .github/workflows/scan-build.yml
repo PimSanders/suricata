@@ -20,10 +20,32 @@ jobs:
   scan-build:
     name: Scan-build
     runs-on: ubuntu-latest
-    container: ubuntu:25.04
+    container: ubuntu:26.04
     steps:
       - name: Cache scan-build
-        uses: actions/cache@9255dc7a253b0ccc959486e2bca901246202afeb
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cargo
+          key: scan-build
+      - run: apt update && apt -y install git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build with scan-build
+        run: ./qa/ci/scan-build.sh
+      - name: 'Upload Scan Build Results'
+        uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: scan-build-results
+          path: scan-build-report/
+          retention-days: 5
+
+  gcc-analyzer:
+    name: GCC analyzer
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Cache scan-build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cargo
           key: scan-build
@@ -38,9 +60,8 @@ jobs:
                 automake \
                 cargo \
                 cbindgen \
-                clang-20 \
-                clang-tools-20 \
                 dpdk-dev \
+                gcc-16 \
                 git \
                 libtool \
                 libpcap-dev \
@@ -62,56 +83,19 @@ jobs:
                 libevent-dev \
                 libevent-pthreads-2.1-7 \
                 liblz4-dev \
-                llvm-20-dev \
                 make \
                 python3-yaml \
                 rustc \
                 software-properties-common \
                 zlib1g \
                 zlib1g-dev
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: git config --global --add safe.directory /__w/suricata/suricata
       - run: ./scripts/bundle.sh
       - run: ./autogen.sh
-      - run: scan-build-20 ./configure --enable-warnings --enable-dpdk --enable-nfqueue --enable-nflog
+      - run: ./configure --enable-warnings --enable-dpdk --enable-nfqueue --enable-nflog --enable-debug-validation
         env:
-          CC: clang-20
-      # disable security.insecureAPI.DeprecatedOrUnsafeBufferHandling explicitly as
-      # this will require significant effort to address.
-      - run: |
-          scan-build-20 --status-bugs --exclude rust \
-                -o scan-build-report/ \
-                -enable-checker valist.Uninitialized \
-                -enable-checker valist.CopyToSelf \
-                -enable-checker valist.Unterminated \
-                -enable-checker security.insecureAPI.bcmp \
-                -enable-checker security.insecureAPI.bcopy \
-                -enable-checker security.insecureAPI.bzero \
-                -enable-checker security.insecureAPI.rand \
-                -enable-checker security.insecureAPI.strcpy \
-                -enable-checker security.insecureAPI.decodeValueOfObjCType \
-                -enable-checker security.FloatLoopCounter \
-                -enable-checker optin.portability.UnixAPI \
-                -enable-checker optin.performance.GCDAntipattern \
-                -enable-checker nullability.NullableReturnedFromNonnull \
-                -enable-checker nullability.NullablePassedToNonnull \
-                -enable-checker nullability.NullableDereferenced \
-                -enable-checker optin.performance.Padding \
-                -enable-checker security.MmapWriteExec \
-                -enable-checker security.PointerSub \
-                -enable-checker security.PutenvStackArray \
-                -enable-checker security.SetgidSetuidOrder \
-                -enable-checker security.cert.env.InvalidPtr \
-                \
-                -disable-checker security.insecureAPI.DeprecatedOrUnsafeBufferHandling \
-                \
-                make
-        env:
-          CC: clang-20
-      - name: 'Upload Scan Build Results'
-        uses: actions/upload-artifact@v6.0.0
-        if: always()
-        with:
-          name: scan-build-results
-          path: scan-build-report/
-          retention-days: 5
+          CC: gcc-16
+          CFLAGS: "-fanalyzer -Werror"
+          SURICATA_LUA_SYS_CFLAGS: ""
+      - run: make

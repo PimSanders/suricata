@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -63,7 +63,6 @@
 #include "app-layer-htp.h"
 
 #include "util-classification-config.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 #include "util-debug.h"
 #include "string.h"
@@ -108,6 +107,44 @@ typedef struct SignatureParser_ {
     char dp[DETECT_MAX_RULE_SIZE];
     char opts[DETECT_MAX_RULE_SIZE];
 } SignatureParser;
+
+/** Valid action scopes per firewall hook class. */
+enum DetectFirewallPolicyClass {
+    DETECT_FIREWALL_POLICY_CLASS_PACKET,
+    DETECT_FIREWALL_POLICY_CLASS_PACKET_PRE_FLOW,
+    DETECT_FIREWALL_POLICY_CLASS_APP
+};
+
+static const uint8_t fw_packet_hook_scopes[] = {
+    ACTION_SCOPE_PACKET,
+    ACTION_SCOPE_HOOK,
+    ACTION_SCOPE_FLOW,
+};
+static const uint8_t fw_packet_pre_flow_hook_scopes[] = {
+    ACTION_SCOPE_PACKET,
+    ACTION_SCOPE_HOOK,
+};
+static const uint8_t fw_app_hook_scopes[] = {
+    ACTION_SCOPE_FLOW,
+    ACTION_SCOPE_TX,
+    ACTION_SCOPE_HOOK,
+};
+
+/** \brief max length of a firewall.policies YAML config path */
+#define FW_POLICY_YAML_PATH_MAX 320
+/** \brief max length of a single YAML path leaf segment (a hook or sub state name) */
+#define FW_POLICY_YAML_PATH_NAME_MAX 64
+/** \brief max number of config paths consulted to resolve one policy */
+#define FW_POLICY_CHAIN_MAX 6
+
+/**
+ * \brief Ordered, most-specific-first list of config paths a single policy can
+ *        be configured at.
+ */
+typedef struct FirewallPolicyChain {
+    char path[FW_POLICY_CHAIN_MAX][FW_POLICY_YAML_PATH_MAX];
+    uint8_t len;
+} FirewallPolicyChain;
 
 const char *DetectListToHumanString(int list)
 {
@@ -701,6 +738,57 @@ SigMatch *DetectGetLastSMByListId(const Signature *s, int list_id, ...)
 }
 
 /**
+ * \brief Get the last SigMatch of keyword \a type in list \a list_id.
+ *
+ * Lets a keyword Setup callback inspect earlier instances of a keyword in
+ * the signature being set up, together with SCSigMatchGetPrevByType() and
+ * SCSigMatchGetCtx(), without depending on the SigMatch layout.
+ *
+ * Only the static lists from DetectSigmatchListEnum are supported. A dynamic
+ * buffer list can have several instances in a signature, each with its own
+ * SigMatch chain, so there is no single list to walk.
+ *
+ * \param s signature being set up
+ * \param list_id static list to search, e.g. DETECT_SM_LIST_MATCH
+ * \param type keyword id, as returned by SCDetectHelperKeywordRegister()
+ *
+ * \retval sm last SigMatch of \a type in the list, or NULL if there is none
+ *         or \a list_id is not a static list
+ */
+const SigMatch *SCDetectSignatureGetLastSMByType(const Signature *s, int list_id, uint16_t type)
+{
+    DEBUG_VALIDATE_BUG_ON(list_id < 0 || list_id >= DETECT_SM_LIST_MAX);
+    if (list_id < 0 || list_id >= DETECT_SM_LIST_MAX)
+        return NULL;
+    return DetectGetLastSMByListId(s, list_id, type, -1);
+}
+
+/**
+ * \brief Get the previous SigMatch of keyword \a type before \a sm.
+ *
+ * \param sm SigMatch to search before, must not be NULL
+ * \param type keyword id
+ *
+ * \retval sm previous SigMatch of \a type in the same list, or NULL if there
+ *         is none
+ */
+const SigMatch *SCSigMatchGetPrevByType(const SigMatch *sm, uint16_t type)
+{
+    return SigMatchGetLastSMByType(sm->prev, type);
+}
+
+/**
+ * \brief Get the keyword context of \a sm, as passed to
+ *        SCSigMatchAppendSMToList() by the keyword's Setup callback.
+ *
+ * \param sm SigMatch, must not be NULL
+ */
+const SigMatchCtx *SCSigMatchGetCtx(const SigMatch *sm)
+{
+    return sm->ctx;
+}
+
+/**
  * \brief Returns the sm with the largest index (added latest) from this sig
  *
  * \retval sm_last Pointer to last sm
@@ -868,6 +956,31 @@ static int DetectSetupDirection(Signature *s, char **str, bool only_dir)
     return 0;
 }
 
+/**
+ * \brief called only with firewall rules, to validate options
+ *
+ *  It is valid to call this before the keyword's value, if any, has been parsed.
+ *
+ * \retval false if the keyword or its action and/or action scope is not supported
+ * in firewall mode
+ */
+static bool SigParseFirewallRuleAllowed(
+        uint32_t sig_flags, uint8_t action, uint8_t action_scope, const char *optname)
+{
+    if ((sig_flags & SIGMATCH_BAN_FIREWALL_RULE) != 0) {
+        SCLogError("keyword \'%s\' is not supported with firewall rules", optname);
+        return false;
+    }
+    if ((sig_flags & SIGMATCH_FIREWALL_ACCEPT_FLOW_ONLY) != 0 &&
+            !((action & ACTION_ACCEPT) != 0 && action_scope == (uint8_t)ACTION_SCOPE_FLOW)) {
+        SCLogError(
+                "keyword \'%s\' is only supported in firewall rules with \'accept:flow\'", optname);
+        return false;
+    }
+    /* for most cases, firewall rules should be allowed */
+    return true;
+}
+
 static int SigParseOptions(DetectEngineCtx *de_ctx, Signature *s, char *optstr, char *output,
         size_t output_size, bool requires)
 {
@@ -968,6 +1081,29 @@ static int SigParseOptions(DetectEngineCtx *de_ctx, Signature *s, char *optstr, 
 #undef URL
     }
 
+    if (s->init_data->firewall_rule &&
+            !SigParseFirewallRuleAllowed(st->flags, s->action, s->action_scope, optname)) {
+        goto error;
+    }
+
+    if (EngineModeIsFirewall() && (st->flags & SIGMATCH_BAN_FIREWALL_MODE) != 0) {
+        SCLogError("keyword \'%s\' is not supported in firewall mode", optname);
+        goto error;
+    }
+
+    /* For non-firewall rules */
+    if (EngineModeIsFirewall() && !s->init_data->firewall_rule &&
+            (st->flags & SIGMATCH_BAN_TD_FIREWALL_MODE) != 0) {
+        SCLogError("keyword \'%s\' is not supported in threat detection rules with firewall mode",
+                optname);
+        goto error;
+    }
+
+    if (EngineModeIsFirewall() && !s->init_data->firewall_rule && s->action & ACTION_CONFIG) {
+        SCLogError(
+                "action \'config\' is not supported in threat detection rules with firewall mode");
+        goto error;
+    }
     int setup_ret = 0;
 
     /* Validate double quoting, trimming trailing white space along the way. */
@@ -1110,7 +1246,7 @@ static int SigParseAddress(DetectEngineCtx *de_ctx,
             s->flags |= SIG_FLAG_SRC_ANY;
 
         s->init_data->src = DetectParseAddress(de_ctx, addrstr,
-                &s->init_data->src_contains_negation);
+                &s->init_data->src_contains_negation, &s->init_data->src_contains_range);
         if (s->init_data->src == NULL)
             goto error;
     } else {
@@ -1118,7 +1254,7 @@ static int SigParseAddress(DetectEngineCtx *de_ctx,
             s->flags |= SIG_FLAG_DST_ANY;
 
         s->init_data->dst = DetectParseAddress(de_ctx, addrstr,
-                &s->init_data->dst_contains_negation);
+                &s->init_data->dst_contains_negation, &s->init_data->dst_contains_range);
         if (s->init_data->dst == NULL)
             goto error;
     }
@@ -1131,13 +1267,22 @@ error:
 
 static bool IsBuiltIn(const char *n)
 {
-    if (strcmp(n, "request_started") == 0 || strcmp(n, "response_started") == 0) {
-        return true;
-    }
-    if (strcmp(n, "request_complete") == 0 || strcmp(n, "response_complete") == 0) {
-        return true;
-    }
-    return false;
+    return strcmp(n, "request_started") == 0 || strcmp(n, "response_started") == 0 ||
+           strcmp(n, "request_complete") == 0 || strcmp(n, "response_complete") == 0;
+}
+
+/**
+ * \brief Generic start/complete hook alias for an app progress state, in config
+ *        form (hyphens), or NULL for intermediate states.
+ */
+const char *DetectFirewallAppGenericHookName(
+        const uint8_t state, const uint8_t complete_state, const int direction)
+{
+    if (state == 0)
+        return (direction == STREAM_TOSERVER) ? "request-started" : "response-started";
+    if (state == complete_state)
+        return (direction == STREAM_TOSERVER) ? "request-complete" : "response-complete";
+    return NULL;
 }
 
 /** \brief register app hooks as generic lists
@@ -1151,70 +1296,134 @@ static bool IsBuiltIn(const char *n)
 void DetectRegisterAppLayerHookLists(void)
 {
     for (AppProto a = ALPROTO_FAILED + 1; a < g_alproto_max; a++) {
-        const char *alproto_name = AppProtoToString(a);
-        if (strcmp(alproto_name, "http") == 0)
-            alproto_name = "http1";
+        const char *alproto_name = AppProtoToStringRaw(a);
         SCLogDebug("alproto %u/%s", a, alproto_name);
 
-        const int max_progress_ts =
-                AppLayerParserGetStateProgressCompletionStatus(a, STREAM_TOSERVER);
-        const int max_progress_tc =
-                AppLayerParserGetStateProgressCompletionStatus(a, STREAM_TOCLIENT);
+        if (AppLayerParserSupportsSubStates(a)) {
+            uint8_t max_sub_state = AppLayerParserGetMaxSubState(a);
+            SCLogDebug("%s: max sub state for %u is %u", alproto_name, a, max_sub_state);
+            for (uint8_t s = 1; s <= max_sub_state; s++) {
+                const uint8_t max_state = AppLayerParserGetSubStateCompletion(
+                        a, s); // TODO allow different completion per direction?
+                const char *sub_state_name = AppLayerParserGetSubStateName(a, s);
+                if (sub_state_name == NULL)
+                    continue;
 
-        char ts_tx_started[64];
-        snprintf(ts_tx_started, sizeof(ts_tx_started), "%s:request_started:generic", alproto_name);
-        DetectAppLayerInspectEngineRegister(
-                ts_tx_started, a, SIG_FLAG_TOSERVER, 0, DetectEngineInspectGenericList, NULL);
-        SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, "request_name", ts_tx_started,
-                (uint32_t)strlen(ts_tx_started));
+                char ts_tx_started[64];
+                snprintf(ts_tx_started, sizeof(ts_tx_started), "%s:%s:request_started:generic",
+                        alproto_name, sub_state_name);
+                DetectAppLayerInspectEngineRegisterSubState(ts_tx_started, a, SIG_FLAG_TOSERVER, s,
+                        0, DetectEngineInspectGenericList, NULL);
 
-        char tc_tx_started[64];
-        snprintf(tc_tx_started, sizeof(tc_tx_started), "%s:response_started:generic", alproto_name);
-        DetectAppLayerInspectEngineRegister(
-                tc_tx_started, a, SIG_FLAG_TOCLIENT, 0, DetectEngineInspectGenericList, NULL);
-        SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, "response_name", tc_tx_started,
-                (uint32_t)strlen(tc_tx_started));
+                char tc_tx_started[64];
+                snprintf(tc_tx_started, sizeof(tc_tx_started), "%s:%s:response_started:generic",
+                        alproto_name, sub_state_name);
+                DetectAppLayerInspectEngineRegisterSubState(tc_tx_started, a, SIG_FLAG_TOCLIENT, s,
+                        0, DetectEngineInspectGenericList, NULL);
 
-        char ts_tx_complete[64];
-        snprintf(ts_tx_complete, sizeof(ts_tx_complete), "%s:request_complete:generic",
-                alproto_name);
-        DetectAppLayerInspectEngineRegister(ts_tx_complete, a, SIG_FLAG_TOSERVER, max_progress_ts,
-                DetectEngineInspectGenericList, NULL);
-        SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, "request_name", ts_tx_complete,
-                (uint32_t)strlen(ts_tx_complete));
+                char ts_tx_complete[64];
+                snprintf(ts_tx_complete, sizeof(ts_tx_complete), "%s:%s:request_complete:generic",
+                        alproto_name, sub_state_name);
+                DetectAppLayerInspectEngineRegisterSubState(ts_tx_complete, a, SIG_FLAG_TOSERVER, s,
+                        max_state, DetectEngineInspectGenericList, NULL);
 
-        char tc_tx_complete[64];
-        snprintf(tc_tx_complete, sizeof(tc_tx_complete), "%s:response_complete:generic",
-                alproto_name);
-        DetectAppLayerInspectEngineRegister(tc_tx_complete, a, SIG_FLAG_TOCLIENT, max_progress_tc,
-                DetectEngineInspectGenericList, NULL);
-        SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, "response_name", tc_tx_complete,
-                (uint32_t)strlen(tc_tx_complete));
+                char tc_tx_complete[64];
+                snprintf(tc_tx_complete, sizeof(tc_tx_complete), "%s:%s:response_complete:generic",
+                        alproto_name, sub_state_name);
+                DetectAppLayerInspectEngineRegisterSubState(tc_tx_complete, a, SIG_FLAG_TOCLIENT, s,
+                        max_state, DetectEngineInspectGenericList, NULL);
 
-        for (int p = 0; p <= max_progress_ts; p++) {
-            const char *name = AppLayerParserGetStateNameById(
-                    IPPROTO_TCP /* TODO no ipproto */, a, p, STREAM_TOSERVER);
-            if (name != NULL && !IsBuiltIn(name)) {
-                char list_name[64];
-                snprintf(list_name, sizeof(list_name), "%s:%s:generic", alproto_name, name);
-                SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, name, list_name,
-                        (uint32_t)strlen(list_name));
+                /* to_server */
+                for (uint8_t state = 0; state <= max_state; state++) {
+                    const char *state_name =
+                            AppLayerParserGetSubStateProgressName(a, s, state, STREAM_TOSERVER);
+                    BUG_ON(state_name == NULL);
 
-                DetectAppLayerInspectEngineRegister(
-                        list_name, a, SIG_FLAG_TOSERVER, p, DetectEngineInspectGenericList, NULL);
+                    if (state_name != NULL && !IsBuiltIn(state_name)) {
+                        char list_name[64];
+                        snprintf(list_name, sizeof(list_name), "%s:%s:%s:generic", alproto_name,
+                                sub_state_name, state_name);
+                        DetectAppLayerInspectEngineRegisterSubState(list_name, a, SIG_FLAG_TOSERVER,
+                                s, state, DetectEngineInspectGenericList, NULL);
+                    }
+                }
+                /* to_client */
+                for (uint8_t state = 0; state <= max_state; state++) {
+                    const char *state_name =
+                            AppLayerParserGetSubStateProgressName(a, s, state, STREAM_TOCLIENT);
+                    BUG_ON(state_name == NULL);
+                    if (state_name != NULL && !IsBuiltIn(state_name)) {
+                        char list_name[64];
+                        snprintf(list_name, sizeof(list_name), "%s:%s:%s:generic", alproto_name,
+                                sub_state_name, state_name);
+                        DetectAppLayerInspectEngineRegisterSubState(list_name, a, SIG_FLAG_TOCLIENT,
+                                s, state, DetectEngineInspectGenericList, NULL);
+                    }
+                }
             }
-        }
-        for (int p = 0; p <= max_progress_tc; p++) {
-            const char *name = AppLayerParserGetStateNameById(
-                    IPPROTO_TCP /* TODO no ipproto */, a, p, STREAM_TOCLIENT);
-            if (name != NULL && !IsBuiltIn(name)) {
-                char list_name[64];
-                snprintf(list_name, sizeof(list_name), "%s:%s:generic", alproto_name, name);
-                SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, name, list_name,
-                        (uint32_t)strlen(list_name));
+        } else {
+            const uint8_t max_progress_ts =
+                    AppLayerParserGetStateProgressCompletionStatus(a, STREAM_TOSERVER);
+            const uint8_t max_progress_tc =
+                    AppLayerParserGetStateProgressCompletionStatus(a, STREAM_TOCLIENT);
 
-                DetectAppLayerInspectEngineRegister(
-                        list_name, a, SIG_FLAG_TOCLIENT, p, DetectEngineInspectGenericList, NULL);
+            char ts_tx_started[64];
+            snprintf(ts_tx_started, sizeof(ts_tx_started), "%s:request_started:generic",
+                    alproto_name);
+            DetectAppLayerInspectEngineRegister(
+                    ts_tx_started, a, SIG_FLAG_TOSERVER, 0, DetectEngineInspectGenericList, NULL);
+            SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, "request_name", ts_tx_started,
+                    (uint32_t)strlen(ts_tx_started));
+
+            char tc_tx_started[64];
+            snprintf(tc_tx_started, sizeof(tc_tx_started), "%s:response_started:generic",
+                    alproto_name);
+            DetectAppLayerInspectEngineRegister(
+                    tc_tx_started, a, SIG_FLAG_TOCLIENT, 0, DetectEngineInspectGenericList, NULL);
+            SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, "response_name", tc_tx_started,
+                    (uint32_t)strlen(tc_tx_started));
+
+            char ts_tx_complete[64];
+            snprintf(ts_tx_complete, sizeof(ts_tx_complete), "%s:request_complete:generic",
+                    alproto_name);
+            DetectAppLayerInspectEngineRegister(ts_tx_complete, a, SIG_FLAG_TOSERVER,
+                    max_progress_ts, DetectEngineInspectGenericList, NULL);
+            SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, "request_name", ts_tx_complete,
+                    (uint32_t)strlen(ts_tx_complete));
+
+            char tc_tx_complete[64];
+            snprintf(tc_tx_complete, sizeof(tc_tx_complete), "%s:response_complete:generic",
+                    alproto_name);
+            DetectAppLayerInspectEngineRegister(tc_tx_complete, a, SIG_FLAG_TOCLIENT,
+                    max_progress_tc, DetectEngineInspectGenericList, NULL);
+            SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, "response_name", tc_tx_complete,
+                    (uint32_t)strlen(tc_tx_complete));
+
+            for (uint8_t p = 0; p <= max_progress_ts; p++) {
+                const char *name = AppLayerParserGetStateNameById(
+                        IPPROTO_TCP /* TODO no ipproto */, a, p, STREAM_TOSERVER);
+                if (name != NULL && !IsBuiltIn(name)) {
+                    char list_name[64];
+                    snprintf(list_name, sizeof(list_name), "%s:%s:generic", alproto_name, name);
+                    SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, name, list_name,
+                            (uint32_t)strlen(list_name));
+
+                    DetectAppLayerInspectEngineRegister(list_name, a, SIG_FLAG_TOSERVER, p,
+                            DetectEngineInspectGenericList, NULL);
+                }
+            }
+            for (uint8_t p = 0; p <= max_progress_tc; p++) {
+                const char *name = AppLayerParserGetStateNameById(
+                        IPPROTO_TCP /* TODO no ipproto */, a, p, STREAM_TOCLIENT);
+                if (name != NULL && !IsBuiltIn(name)) {
+                    char list_name[64];
+                    snprintf(list_name, sizeof(list_name), "%s:%s:generic", alproto_name, name);
+                    SCLogDebug("- hook %s:%s list %s (%u)", alproto_name, name, list_name,
+                            (uint32_t)strlen(list_name));
+
+                    DetectAppLayerInspectEngineRegister(list_name, a, SIG_FLAG_TOCLIENT, p,
+                            DetectEngineInspectGenericList, NULL);
+                }
             }
         }
     }
@@ -1299,11 +1508,12 @@ static int SigParseProtoHookPkt(Signature *s, const char *proto_hook, const char
     return 0;
 }
 
-static SignatureHook SetAppHook(const AppProto alproto, int progress)
+static SignatureHook SetAppHook(const AppProto alproto, uint8_t sub_state, uint8_t progress)
 {
     SignatureHook h = {
         .type = SIGNATURE_HOOK_TYPE_APP,
         .t.app.alproto = alproto,
+        .t.app.sub_state = sub_state,
         .t.app.app_progress = progress,
     };
     return h;
@@ -1312,43 +1522,152 @@ static SignatureHook SetAppHook(const AppProto alproto, int progress)
 /**
  * \param proto_hook string of protocol and hook, e.g. dns:request_complete
  */
-static int SigParseProtoHookApp(Signature *s, const char *proto_hook, const char *p, const char *h)
+static int SigParseProtoHookApp(
+        Signature *s, const char *proto_hook, const char *p, const char *in_h)
 {
-    if (strcmp(h, "request_started") == 0) {
-        s->flags |= SIG_FLAG_TOSERVER;
-        s->init_data->hook =
-                SetAppHook(s->alproto, 0); // state 0 should be the starting state in each protocol.
-    } else if (strcmp(h, "response_started") == 0) {
-        s->flags |= SIG_FLAG_TOCLIENT;
-        s->init_data->hook =
-                SetAppHook(s->alproto, 0); // state 0 should be the starting state in each protocol.
-    } else if (strcmp(h, "request_complete") == 0) {
-        s->flags |= SIG_FLAG_TOSERVER;
-        s->init_data->hook = SetAppHook(s->alproto,
-                AppLayerParserGetStateProgressCompletionStatus(s->alproto, STREAM_TOSERVER));
-    } else if (strcmp(h, "response_complete") == 0) {
-        s->flags |= SIG_FLAG_TOCLIENT;
-        s->init_data->hook = SetAppHook(s->alproto,
-                AppLayerParserGetStateProgressCompletionStatus(s->alproto, STREAM_TOCLIENT));
-    } else {
-        const int progress_ts = AppLayerParserGetStateIdByName(
-                IPPROTO_TCP /* TODO */, s->alproto, h, STREAM_TOSERVER);
-        if (progress_ts >= 0) {
-            s->flags |= SIG_FLAG_TOSERVER;
-            s->init_data->hook = SetAppHook(s->alproto, progress_ts);
-        } else {
-            const int progress_tc = AppLayerParserGetStateIdByName(
-                    IPPROTO_TCP /* TODO */, s->alproto, h, STREAM_TOCLIENT);
-            if (progress_tc < 0) {
-                return -1;
-            }
-            s->flags |= SIG_FLAG_TOCLIENT;
-            s->init_data->hook = SetAppHook(s->alproto, progress_tc);
-        }
+    char hook[64];
+    char generic_hook_name[256];
+    strlcpy(hook, in_h, sizeof(hook));
+    const char *h = hook;
+    const char *t = NULL;
+    uint8_t sub_state = 0;
+
+    bool has_type = strchr(hook, ':') != NULL;
+    if (has_type) {
+        char *rem = NULL;
+        t = strtok_r(hook, ":", &rem);
+        h = rem;
+        SCLogDebug("h: '%s' t: '%s'", h, t);
+    }
+    if (h == NULL || strlen(h) == 0) {
+        SCLogError("invalid hook specification '%s'", hook);
+        return -1;
     }
 
-    char generic_hook_name[64];
-    snprintf(generic_hook_name, sizeof(generic_hook_name), "%s:generic", proto_hook);
+    if (t != NULL) {
+        if (strlen(t) == 0) {
+            SCLogError("invalid tx type specification '%s'", hook);
+            return -1;
+        }
+        if (strcmp(p, "http2") == 0 || strcmp(p, "doh2") == 0) {
+            if (strcmp(t, "stream") == 0) {
+                sub_state = HTTP2TxTypeStream;
+            } else if (strcmp(t, "global") == 0) {
+                sub_state = HTTP2TxTypeGlobal;
+            } else {
+                SCLogError("unknown %s tx type specification '%s': valid values are 'stream' "
+                           "and 'global'",
+                        p, hook);
+                return -1;
+            }
+        } else {
+            SCLogError("sub states currently only supported for http2 and doh2");
+            return -1;
+        }
+        /* FW hook LTE mode: the lower bound form is firewall only */
+        if (*h == '<') {
+            if (!(s->flags & SIG_FLAG_FIREWALL)) {
+                SCLogError("hook '%s': the lower bound form '<' is only allowed for firewall "
+                           "rules",
+                        in_h);
+                return -1;
+            }
+            h++;
+            SCLogDebug("hook and prior hooks: '%s'", h);
+            s->flags |= SIG_FLAG_FW_HOOK_LTE;
+        }
+        const uint8_t max_state = AppLayerParserGetSubStateCompletion(
+                s->alproto, sub_state); // TODO allow different completion per direction?
+        if (strcmp(h, "request_started") == 0) {
+            s->flags |= SIG_FLAG_TOSERVER;
+            s->init_data->hook = SetAppHook(s->alproto, sub_state,
+                    0); // state 0 should be the starting state in each protocol.
+        } else if (strcmp(h, "response_started") == 0) {
+            s->flags |= SIG_FLAG_TOCLIENT;
+            s->init_data->hook = SetAppHook(s->alproto, sub_state,
+                    0); // state 0 should be the starting state in each protocol.
+        } else if (strcmp(h, "request_complete") == 0) {
+            s->flags |= SIG_FLAG_TOSERVER;
+            s->init_data->hook = SetAppHook(s->alproto, sub_state, max_state);
+        } else if (strcmp(h, "response_complete") == 0) {
+            s->flags |= SIG_FLAG_TOCLIENT;
+            s->init_data->hook = SetAppHook(s->alproto, sub_state, max_state);
+        } else {
+            const int8_t progress_ts =
+                    AppLayerParserGetSubStateProgressId(s->alproto, sub_state, h, STREAM_TOSERVER);
+            if (progress_ts >= 0) {
+                s->flags |= SIG_FLAG_TOSERVER;
+                s->init_data->hook = SetAppHook(s->alproto, sub_state, progress_ts);
+            } else {
+                const int8_t progress_tc = AppLayerParserGetSubStateProgressId(
+                        s->alproto, sub_state, h, STREAM_TOCLIENT);
+                if (progress_tc < 0) {
+                    return -1;
+                }
+                s->flags |= SIG_FLAG_TOCLIENT;
+                s->init_data->hook = SetAppHook(s->alproto, sub_state, progress_tc);
+            }
+        }
+        snprintf(generic_hook_name, sizeof(generic_hook_name), "%s:%s:%s:generic", p, t, h);
+    } else {
+        if (AppLayerParserSupportsSubStates(s->alproto)) {
+            SCLogError(
+                    "protocol %s requires a substate specification: %s:<sub_state>:%s", p, p, hook);
+            return -1;
+        }
+
+        /* FW hook LTE mode: the lower bound form is firewall only */
+        if (*h == '<') {
+            if (!(s->flags & SIG_FLAG_FIREWALL)) {
+                SCLogError("hook '%s': the lower bound form '<' is only allowed for firewall "
+                           "rules",
+                        in_h);
+                return -1;
+            }
+            h++;
+            SCLogDebug("hook and prior hooks: '%s'", h);
+            s->flags |= SIG_FLAG_FW_HOOK_LTE;
+        }
+        SCLogDebug("h:'%s'", h);
+        if (strcmp(h, "request_started") == 0) {
+            s->flags |= SIG_FLAG_TOSERVER;
+            s->init_data->hook = SetAppHook(s->alproto, sub_state,
+                    0); // state 0 should be the starting state in each protocol.
+        } else if (strcmp(h, "response_started") == 0) {
+            s->flags |= SIG_FLAG_TOCLIENT;
+            s->init_data->hook = SetAppHook(s->alproto, sub_state,
+                    0); // state 0 should be the starting state in each protocol.
+        } else if (strcmp(h, "request_complete") == 0) {
+            s->flags |= SIG_FLAG_TOSERVER;
+            s->init_data->hook = SetAppHook(s->alproto, sub_state,
+                    AppLayerParserGetStateProgressCompletionStatus(s->alproto, STREAM_TOSERVER));
+        } else if (strcmp(h, "response_complete") == 0) {
+            s->flags |= SIG_FLAG_TOCLIENT;
+            s->init_data->hook = SetAppHook(s->alproto, sub_state,
+                    AppLayerParserGetStateProgressCompletionStatus(s->alproto, STREAM_TOCLIENT));
+        } else {
+            const int progress_ts = AppLayerParserGetStateIdByName(
+                    IPPROTO_TCP /* TODO */, s->alproto, h, STREAM_TOSERVER);
+            if (progress_ts >= 0) {
+                if (progress_ts >= APP_LAYER_MAX_PROGRESS) {
+                    return -1;
+                }
+                s->flags |= SIG_FLAG_TOSERVER;
+                s->init_data->hook = SetAppHook(s->alproto, sub_state, (uint8_t)progress_ts);
+            } else {
+                const int progress_tc = AppLayerParserGetStateIdByName(
+                        IPPROTO_TCP /* TODO */, s->alproto, h, STREAM_TOCLIENT);
+                if (progress_tc < 0 || progress_tc >= APP_LAYER_MAX_PROGRESS) {
+                    return -1;
+                }
+                s->flags |= SIG_FLAG_TOCLIENT;
+                s->init_data->hook = SetAppHook(s->alproto, sub_state, (uint8_t)progress_tc);
+            }
+        }
+        snprintf(generic_hook_name, sizeof(generic_hook_name), "%s:%s:generic", p, h);
+    }
+    SCLogDebug("generic_hook_name %s", generic_hook_name);
+
     int list = DetectBufferTypeGetByName(generic_hook_name);
     if (list < 0) {
         SCLogError("no list registered as %s for hook %s", generic_hook_name, proto_hook);
@@ -1360,7 +1679,9 @@ static int SigParseProtoHookApp(Signature *s, const char *proto_hook, const char
             SignatureHookTypeToString(s->init_data->hook.type), s->init_data->hook.t.app.alproto,
             s->init_data->hook.t.app.app_progress);
 
-    s->app_progress_hook = (uint8_t)s->init_data->hook.t.app.app_progress;
+    s->app_progress_hook = s->init_data->hook.t.app.app_progress;
+    /* the hook parser only accepts known sub states of the protocol */
+    s->sub_state = s->init_data->hook.t.app.sub_state;
     return 0;
 }
 
@@ -1386,36 +1707,40 @@ void DetectListSupportedProtocols(void)
 static int SigParseProto(Signature *s, const char *protostr)
 {
     SCEnter();
-    if (strlen(protostr) > 32)
+    if (strlen(protostr) >= 64)
         return -1;
 
-    char proto[33];
-    strlcpy(proto, protostr, 33);
+    char proto[64];
+    strlcpy(proto, protostr, sizeof(proto));
     const char *p = proto;
     const char *h = NULL;
 
     bool has_hook = strchr(proto, ':') != NULL;
     if (has_hook) {
-        char *xsaveptr = NULL;
-        p = strtok_r(proto, ":", &xsaveptr);
-        h = strtok_r(NULL, ":", &xsaveptr);
+        char *rem = NULL;
+        p = strtok_r(proto, ":", &rem);
+        h = rem;
         SCLogDebug("p: '%s' h: '%s'", p, h);
     }
-    if (p == NULL) {
+    if (p == NULL || strlen(p) == 0) {
         SCLogError("invalid protocol specification '%s'", proto);
         return -1;
     }
 
-    int r = DetectProtoParse(&s->proto, p);
+    int r = DetectProtoParse(&s->init_data->proto, (char *)p);
     if (r < 0) {
         s->alproto = AppLayerGetProtoByName(p);
         /* indicate that the signature is app-layer */
         if (s->alproto != ALPROTO_UNKNOWN) {
             s->flags |= SIG_FLAG_APPLAYER;
 
-            AppLayerProtoDetectSupportedIpprotos(s->alproto, s->proto.proto);
+            AppLayerProtoDetectSupportedIpprotos(s->alproto, s->init_data->proto.proto);
 
             if (h) {
+                if (strlen(h) == 0) {
+                    SCLogError("invalid protocol specification '%s'", proto);
+                    return -1;
+                }
                 if (SigParseProtoHookApp(s, protostr, p, h) < 0) {
                     SCLogError("protocol \"%s\" does not support hook \"%s\"", p, h);
                     SCReturnInt(-1);
@@ -1442,9 +1767,9 @@ static int SigParseProto(Signature *s, const char *protostr)
 
     /* if any of these flags are set they are set in a mutually exclusive
      * manner */
-    if (s->proto.flags & DETECT_PROTO_ONLY_PKT) {
+    if (s->init_data->proto.flags & DETECT_PROTO_ONLY_PKT) {
         s->flags |= SIG_FLAG_REQUIRE_PACKET;
-    } else if (s->proto.flags & DETECT_PROTO_ONLY_STREAM) {
+    } else if (s->init_data->proto.flags & DETECT_PROTO_ONLY_STREAM) {
         s->flags |= SIG_FLAG_REQUIRE_STREAM;
     }
 
@@ -1553,13 +1878,14 @@ static uint8_t ActionStringToFlags(const char *action)
  *        to its Signature instance.
  *
  * \param s      Pointer to the Signature instance to which the action belongs.
- * \param action Pointer to the action string used by the Signature.
+ * \param action_in Pointer to the action string used by the Signature.
  *
  * \retval  0 On successfully parsing the action string and adding it to the
  *            Signature.
  * \retval -1 On failure.
  */
-static int SigParseAction(Signature *s, const char *action_in)
+static int SigParseActionDo(const char *action_in, const int idx, const bool fw_rule,
+        uint8_t *action_out, uint8_t *scope_out)
 {
     char action[32];
     strlcpy(action, action_in, sizeof(action));
@@ -1582,6 +1908,33 @@ static int SigParseAction(Signature *s, const char *action_in)
     if (flags == 0)
         return -1;
 
+    if (fw_rule) {
+        /* in firewall mode, drop is just drop. Whereas in IDS/IPS mode, drop is drop+alert.
+         * Same for reject which includes ACTION_DROP. */
+        if (flags & ACTION_DROP) {
+            flags &= ~ACTION_ALERT;
+        }
+
+        if (idx == 0 &&
+                !(flags & (ACTION_ACCEPT | ACTION_DROP | ACTION_REJECT_ANY | ACTION_CONFIG))) {
+            SCLogError("only accept, config, drop and reject actions allowed as primary action "
+                       "firewall "
+                       "rules");
+            return -1;
+        }
+        if (idx > 0 &&
+                (flags & (ACTION_ACCEPT | ACTION_DROP | ACTION_REJECT_ANY | ACTION_CONFIG))) {
+            SCLogError("accept, config, drop and reject actions not allowed as secondary action "
+                       "firewall "
+                       "rules");
+            return -1;
+        }
+        if (idx > 0 && (flags & ACTION_PASS) && !(*action_out & ACTION_ACCEPT)) {
+            SCLogError("'pass' is only supported as a secondary action for 'accept'");
+            return -1;
+        }
+    }
+
     /* parse scope, if any */
     if (o) {
         uint8_t scope_flags = 0;
@@ -1596,7 +1949,6 @@ static int SigParseAction(Signature *s, const char *action_in)
                         o, action_in);
                 return -1;
             }
-            s->action_scope = scope_flags;
         } else if (flags & (ACTION_ACCEPT)) {
             if (strcmp(o, "packet") == 0) {
                 scope_flags = (uint8_t)ACTION_SCOPE_PACKET;
@@ -1613,7 +1965,6 @@ static int SigParseAction(Signature *s, const char *action_in)
                         o, action_in);
                 return -1;
             }
-            s->action_scope = scope_flags;
         } else if (flags & (ACTION_CONFIG)) {
             if (strcmp(o, "packet") == 0) {
                 scope_flags = (uint8_t)ACTION_SCOPE_PACKET;
@@ -1622,33 +1973,68 @@ static int SigParseAction(Signature *s, const char *action_in)
                         action_in);
                 return -1;
             }
-            s->action_scope = scope_flags;
         } else {
             SCLogError("invalid action scope '%s' in action '%s': scope only supported for actions "
                        "'drop', 'pass' and 'reject'",
                     o, action_in);
             return -1;
         }
+        if (*scope_out != 0 && *scope_out != scope_flags) {
+            SCLogError("multi-action rules cannot use different action scopes");
+            return -1;
+        }
+        *scope_out = scope_flags;
+    } else if (*scope_out != 0 && (flags & ACTION_PASS)) {
+        /* No scope given, this action inherits the scope set by the preceding
+         * actions of a multi-action rule. */
+        if (*scope_out != ACTION_SCOPE_PACKET && *scope_out != ACTION_SCOPE_FLOW) {
+            SCLogError("invalid action scope '%s' in action '%s': only 'packet' and 'flow' allowed",
+                    ActionScopeToString((enum ActionScope) * scope_out), action_in);
+            return -1;
+        }
     }
 
     /* require explicit action scope for fw rules */
-    if (s->init_data->firewall_rule && s->action_scope == 0) {
+    if (fw_rule && *scope_out == 0) {
         SCLogError("firewall rules require setting an explicit action scope");
         return -1;
     }
 
-    if (!s->init_data->firewall_rule && (flags & ACTION_ACCEPT)) {
+    if (!fw_rule && (flags & ACTION_ACCEPT)) {
         SCLogError("'accept' action only supported for firewall rules");
         return -1;
     }
+    *action_out |= flags;
+    return 0;
+}
 
-    if (s->init_data->firewall_rule && (flags & ACTION_PASS)) {
-        SCLogError("'pass' action not supported for firewall rules");
-        return -1;
+static int SigParseAction(Signature *s, const char *action_in)
+{
+    /* multi-action rules are only supported for firewall rules at this time. */
+    if (!s->init_data->firewall_rule)
+        return SigParseActionDo(action_in, 0, false, &s->action, &s->action_scope);
+
+    int r = 0;
+    char *copy = SCStrdup(action_in);
+    if (copy == NULL)
+        FatalError("could not duplicate opt string");
+
+    int i = 0;
+    char *xsaveptr = NULL;
+    char *a = strtok_r(copy, ",", &xsaveptr);
+    while (a != NULL) {
+        if (SigParseActionDo(a, i, true, &s->action, &s->action_scope) < 0) {
+            r = -1;
+            break;
+        }
+        a = strtok_r(NULL, ",", &xsaveptr);
+        i++;
     }
 
-    s->action = flags;
-    return 0;
+    SCFree(copy);
+
+    SCLogDebug("s->action %02x", s->action);
+    return r;
 }
 
 /**
@@ -1779,8 +2165,12 @@ static int SigParseBasics(DetectEngineCtx *de_ctx, Signature *s, const char *sig
     while (isspace(*index) || *index == '(') {
         index++;
     }
+    bool closing = false;
     for (size_t i = strlen(index); i > 0; i--) {
-        if (isspace(index[i - 1]) || index[i - 1] == ')') {
+        if (index[i - 1] == ')') {
+            closing = true;
+            index[i - 1] = '\0';
+        } else if (isspace(index[i - 1])) {
             index[i - 1] = '\0';
         } else {
             break;
@@ -1790,6 +2180,11 @@ static int SigParseBasics(DetectEngineCtx *de_ctx, Signature *s, const char *sig
 
     if (scan_only) {
         return 0;
+    }
+
+    if (!closing && de_ctx->rule_file) {
+        SCLogWarning(
+                "Rule missing closing parenthesis at %s:%u", de_ctx->rule_file, de_ctx->rule_line);
     }
 
     /* Parse Action */
@@ -1889,6 +2284,7 @@ static int SigParse(DetectEngineCtx *de_ctx, Signature *s, const char *sigstr,
     /* we can have no options, so make sure we have them */
     if (strlen(parser->opts) > 0) {
         size_t buffer_size = strlen(parser->opts) + 1;
+        DEBUG_VALIDATE_BUG_ON(buffer_size > DETECT_MAX_RULE_SIZE);
         char input[buffer_size];
         char output[buffer_size];
         memset(input, 0x00, buffer_size);
@@ -2116,6 +2512,9 @@ void SigFree(DetectEngineCtx *de_ctx, Signature *s)
     if (s->dp != NULL) {
         DetectPortCleanupList(NULL, s->dp);
     }
+    if (s->proto) {
+        SCFree(s->proto);
+    }
 
     if (s->msg != NULL)
         SCFree(s->msg);
@@ -2142,6 +2541,67 @@ void SigFree(DetectEngineCtx *de_ctx, Signature *s)
     DetectEngineAppInspectionEngineSignatureFree(de_ctx, s);
 
     SCFree(s);
+}
+
+static bool FirewallScopeValidForClass(uint8_t scope, enum DetectFirewallPolicyClass pol_class)
+{
+    const uint8_t *set = NULL;
+    size_t n = 0;
+    switch (pol_class) {
+        case DETECT_FIREWALL_POLICY_CLASS_PACKET:
+            set = fw_packet_hook_scopes;
+            n = ARRAY_SIZE(fw_packet_hook_scopes);
+            break;
+        case DETECT_FIREWALL_POLICY_CLASS_PACKET_PRE_FLOW:
+            set = fw_packet_pre_flow_hook_scopes;
+            n = ARRAY_SIZE(fw_packet_pre_flow_hook_scopes);
+            break;
+        case DETECT_FIREWALL_POLICY_CLASS_APP:
+            set = fw_app_hook_scopes;
+            n = ARRAY_SIZE(fw_app_hook_scopes);
+            break;
+        default:
+            FatalError("Invalid firewall policy class %u", (unsigned)pol_class);
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (set[i] == scope) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * \brief Render the valid scopes for a hook class to a string.
+ */
+static void FirewallScopeHintForClass(
+        enum DetectFirewallPolicyClass pol_class, char *out, size_t out_size)
+{
+    const uint8_t *set = NULL;
+    size_t n = 0;
+    switch (pol_class) {
+        case DETECT_FIREWALL_POLICY_CLASS_PACKET:
+            set = fw_packet_hook_scopes;
+            n = ARRAY_SIZE(fw_packet_hook_scopes);
+            break;
+        case DETECT_FIREWALL_POLICY_CLASS_PACKET_PRE_FLOW:
+            set = fw_packet_pre_flow_hook_scopes;
+            n = ARRAY_SIZE(fw_packet_pre_flow_hook_scopes);
+            break;
+        case DETECT_FIREWALL_POLICY_CLASS_APP:
+            set = fw_app_hook_scopes;
+            n = ARRAY_SIZE(fw_app_hook_scopes);
+            break;
+        default:
+            FatalError("Invalid firewall policy class %u", (unsigned)pol_class);
+    }
+    out[0] = '\0';
+    for (size_t i = 0; i < n; i++) {
+        if ((i > 0 && strlcat(out, "/", out_size) >= out_size) ||
+                strlcat(out, ActionScopeToString((enum ActionScope)set[i]), out_size) >= out_size) {
+            FatalError("firewall policy scope hint too long");
+        }
+    }
 }
 
 /**
@@ -2230,6 +2690,29 @@ int DetectSignatureSetMultiAppProto(Signature *s, const AppProto *alprotos)
         }
     }
     return 0;
+}
+
+/**
+ * \brief Check if the keyword option being set up was negated.
+ *
+ * Only set for keywords registered with the SIGMATCH_HANDLE_NEGATION flag,
+ * in which case the leading '!' is stripped from the option value before it
+ * is passed to the keyword's Setup callback.
+ *
+ * Note: Must only be called from the `Setup` callback of the keyword currently
+ * being setup.
+ *
+ * \param s signature being set up
+ *
+ * \retval true if the option was prefixed with '!'
+ */
+bool SCDetectSetupSignatureIsNegated(const Signature *s)
+{
+    DEBUG_VALIDATE_BUG_ON(s->init_data == NULL);
+    if (s->init_data) {
+        return s->init_data->negated;
+    }
+    return NULL;
 }
 
 int SCDetectSignatureSetAppProto(Signature *s, AppProto alproto)
@@ -2399,6 +2882,11 @@ static void SigSetupPrefilter(DetectEngineCtx *de_ctx, Signature *s)
     SCLogDebug("s %u: set up prefilter/mpm", s->id);
     DEBUG_VALIDATE_BUG_ON(s->init_data->mpm_sm != NULL);
 
+    if (s->flags & SIG_FLAG_FW_HOOK_LTE) {
+        SCLogDebug("no prefilter for SIG_FLAG_FW_HOOK_LTE sig");
+        SCReturn;
+    }
+
     if (s->init_data->prefilter_sm != NULL) {
         if (s->init_data->prefilter_sm->type == DETECT_CONTENT) {
             RetrieveFPForSig(de_ctx, s);
@@ -2490,6 +2978,47 @@ static bool DetectFirewallRuleValidate(const DetectEngineCtx *de_ctx, const Sign
                 s->id);
         return false;
     }
+    if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_PKT &&
+            s->init_data->hook.t.pkt.ph == SIGNATURE_HOOK_PKT_PRE_FLOW &&
+            !FirewallScopeValidForClass(
+                    s->action_scope, DETECT_FIREWALL_POLICY_CLASS_PACKET_PRE_FLOW)) {
+        char hint[32]; // space to combine ActionScopeToString results
+        FirewallScopeHintForClass(DETECT_FIREWALL_POLICY_CLASS_PACKET_PRE_FLOW, hint, sizeof(hint));
+        SCLogError("rule %u: action scope (\"%s\") is not valid for the \"pre_flow\" hook. Valid "
+                   "scopes: %s",
+                s->id, ActionScopeToString((enum ActionScope)s->action_scope), hint);
+        return false;
+    }
+    if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP) {
+        switch (s->action_scope) {
+            case ACTION_SCOPE_PACKET:
+                if (!(DetectProtoContainsProto(&s->init_data->proto, IPPROTO_UDP))) {
+                    if (s->action & (ACTION_ACCEPT | ACTION_DROP)) {
+                        SCLogError("rule %u uses action scope \"packet\" for an non-UDP app hook",
+                                s->id);
+                        return false;
+                    }
+                }
+                break;
+            case ACTION_SCOPE_FLOW:
+            case ACTION_SCOPE_AUTO:
+            case ACTION_SCOPE_TX:
+            case ACTION_SCOPE_HOOK:
+                // supported for app hooks
+                break;
+        }
+    }
+    if (s->flags & SIG_FLAG_FW_HOOK_LTE) {
+        if (!(((s->action & ACTION_ACCEPT) != 0) &&
+                    (s->action_scope == ACTION_SCOPE_FLOW || s->action_scope == ACTION_SCOPE_TX ||
+                            s->action_scope == ACTION_SCOPE_HOOK))) {
+            SCLogError("rule %u: auto-accept notation (<hook) can only be used with accept:flow, "
+                       "accept:tx and accept:hook",
+                    s->id);
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -2597,44 +3126,84 @@ static int SigValidateCheckBuffers(
             SCReturnInt(0);
         }
 
+        uint32_t app_buffers_evaluated = 0;
+        bool buffer_consumed = false;
+        uint32_t buffer_skip_alproto = 0;
+        uint32_t buffer_skip_substate = 0;
         const DetectEngineAppInspectionEngine *app = de_ctx->app_inspect_engines;
         for (; app != NULL; app = app->next) {
-            if (app->sm_list == b->id &&
-                    (AppProtoEquals(s->alproto, app->alproto) || s->alproto == 0)) {
-                SCLogDebug("engine %s dir %d alproto %d",
-                        DetectEngineBufferTypeGetNameById(de_ctx, app->sm_list), app->dir,
-                        app->alproto);
-                SCLogDebug("b->id %d nlists %d", b->id, nlists);
+            if (app->sm_list != b->id)
+                continue;
+            app_buffers_evaluated++;
 
-                if (b->only_tc) {
-                    if (app->dir == 1)
-                        (*tc_excl)++;
-                } else if (b->only_ts) {
-                    if (app->dir == 0)
-                        (*ts_excl)++;
-                } else {
-                    bufdir[b->id].ts += (app->dir == 0);
-                    bufdir[b->id].tc += (app->dir == 1);
-                }
-
+            if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP) {
                 /* only allow rules to use the hook for engines at that
-                 * exact progress for now. */
-                if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP) {
-                    if ((s->flags & SIG_FLAG_TOSERVER) && (app->dir == 0) &&
-                            app->progress != s->init_data->hook.t.app.app_progress) {
-                        SCLogError("engine progress value %d doesn't match hook %u", app->progress,
-                                s->init_data->hook.t.app.app_progress);
-                        SCReturnInt(0);
-                    }
-                    if ((s->flags & SIG_FLAG_TOCLIENT) && (app->dir == 1) &&
-                            app->progress != s->init_data->hook.t.app.app_progress) {
-                        SCLogError("engine progress value doesn't match hook");
-                        SCReturnInt(0);
-                    }
+                 * exact progress for now. We make an exception for generic
+                 * engines like app-layer-event. */
+                if (!(AppProtoEqualsStrict(s->alproto, app->alproto) ||
+                            app->alproto == ALPROTO_UNKNOWN)) {
+                    SCLogDebug("%u:%s: for buffer %s skip engine %s alproto %s", s->id,
+                            AppProtoToString(s->alproto), bt->name,
+                            DetectEngineBufferTypeGetNameById(de_ctx, app->sm_list),
+                            AppProtoToString(app->alproto));
+                    buffer_skip_alproto++;
+                    continue;
+                }
+                if (app->alproto != ALPROTO_UNKNOWN &&
+                        app->sub_state != s->init_data->hook.t.app.sub_state) {
+                    buffer_skip_substate++;
+                    continue;
+                }
+            } else {
+                if (!(AppProtoEquals(s->alproto, app->alproto) || s->alproto == ALPROTO_UNKNOWN ||
+                            app->alproto == ALPROTO_UNKNOWN)) {
+                    SCLogDebug("%u:%s: for buffer %s skip engine %s alproto %s", s->id,
+                            AppProtoToString(s->alproto), bt->name,
+                            DetectEngineBufferTypeGetNameById(de_ctx, app->sm_list),
+                            AppProtoToString(app->alproto));
+                    buffer_skip_alproto++;
+                    continue;
                 }
             }
-        }
 
+            SCLogDebug("engine %s dir %d alproto %d",
+                    DetectEngineBufferTypeGetNameById(de_ctx, app->sm_list), app->dir,
+                    app->alproto);
+            SCLogDebug("b->id %d nlists %d", b->id, nlists);
+
+            if (b->only_tc) {
+                if (app->dir == 1)
+                    (*tc_excl)++;
+            } else if (b->only_ts) {
+                if (app->dir == 0)
+                    (*ts_excl)++;
+            } else {
+                bufdir[b->id].ts += (app->dir == 0);
+                bufdir[b->id].tc += (app->dir == 1);
+            }
+
+            if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP) {
+                if ((s->flags & SIG_FLAG_TOSERVER) && (app->dir == 0) &&
+                        app->progress != s->init_data->hook.t.app.app_progress) {
+                    SCLogError("engine progress value %d doesn't match hook %u", app->progress,
+                            s->init_data->hook.t.app.app_progress);
+                    SCReturnInt(0);
+                }
+                if ((s->flags & SIG_FLAG_TOCLIENT) && (app->dir == 1) &&
+                        app->progress != s->init_data->hook.t.app.app_progress) {
+                    SCLogError("engine progress value doesn't match hook");
+                    SCReturnInt(0);
+                }
+            }
+
+            buffer_consumed = true;
+        }
+        if (app_buffers_evaluated && !buffer_consumed) {
+            SCLogError("incompatible rule conditions, skipped buffer %s, reasons: app proto %u sub "
+                       "state %u",
+                    bt->name, buffer_skip_alproto, buffer_skip_substate);
+            SCReturnInt(0);
+        }
         if (!DetectEngineBufferRunValidateCallback(de_ctx, b->id, s, &de_ctx->sigerror)) {
             SCReturnInt(0);
         }
@@ -2679,6 +3248,11 @@ static int SigValidatePacketStream(const Signature *s)
     if ((s->flags & SIG_FLAG_REQUIRE_PACKET) && (s->flags & SIG_FLAG_REQUIRE_STREAM)) {
         SCLogError("can't mix packet keywords with "
                    "tcp-stream or flow:only_stream.  Invalidating signature.");
+        SCReturnInt(0);
+    }
+    if ((s->flags & SIG_FLAG_REQUIRE_PACKET) &&
+            (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP)) {
+        SCLogError("can't use packet keywords in an app hook rule.");
         SCReturnInt(0);
     }
     SCReturnInt(1);
@@ -2728,7 +3302,7 @@ static void SigConsolidateTcpBuffer(Signature *s)
      * - pkt vs stream vs depth/offset
      * - pkt vs stream vs stream_size
      */
-    if (s->proto.proto[IPPROTO_TCP / 8] & (1 << (IPPROTO_TCP % 8))) {
+    if (DetectProtoContainsProto(&s->init_data->proto, IPPROTO_TCP)) {
         if (s->init_data->smlists[DETECT_SM_LIST_PMATCH]) {
             if (!(s->flags & (SIG_FLAG_REQUIRE_PACKET | SIG_FLAG_REQUIRE_STREAM))) {
                 s->flags |= SIG_FLAG_REQUIRE_STREAM;
@@ -2802,6 +3376,41 @@ static int SigValidateFileHandling(const Signature *s)
     SCReturnInt(1);
 }
 
+static bool SigValidateEthernet(const Signature *s)
+{
+    if (s->init_data->proto.flags & (DETECT_PROTO_ETHERNET | DETECT_PROTO_ARP)) {
+        if ((s->flags & (SIG_FLAG_SP_ANY | SIG_FLAG_DP_ANY)) !=
+                (SIG_FLAG_SP_ANY | SIG_FLAG_DP_ANY)) {
+            SCLogError("can't use ports with ether or arp rule");
+            return false;
+        }
+    }
+    return true;
+}
+
+/* `pkthdr` is meant to allow matching on "any" packet with a decoder event. */
+static bool SigValidateProtoPkthdr(const Signature *s)
+{
+    if ((s->init_data->proto.flags & DETECT_PROTO_L2_ANY) && s->type != SIG_TYPE_DEONLY) {
+        SCLogError("protocol 'pkthdr' is for decoder-events only");
+        return false;
+    }
+    return true;
+}
+
+static bool SigValidateFlowbitUse(DetectEngineCtx *de_ctx, const Signature *s)
+{
+    DEBUG_VALIDATE_BUG_ON(de_ctx->max_flowbits == 0);
+
+    if (s->init_data->total_flowbits > de_ctx->max_flowbits) {
+        SCLogError(
+                "rule %u: too many flowbits (max %u per signature)", s->id, de_ctx->max_flowbits);
+        return false;
+    }
+
+    return true;
+}
+
 /**
  *  \internal
  *  \brief validate and consolidate parsed signature
@@ -2824,6 +3433,10 @@ static int SigValidateConsolidate(
         SCReturnInt(0);
     }
 
+    if (!SigValidateEthernet(s)) {
+        SCReturnInt(0);
+    }
+
     int ts_excl = 0;
     int tc_excl = 0;
     int dir_amb = 0;
@@ -2840,6 +3453,17 @@ static int SigValidateConsolidate(
 
     SignatureSetType(de_ctx, s);
     DetectRuleSetTable(s);
+
+    if (!SigValidateProtoPkthdr(s)) {
+        SCReturnInt(0);
+    }
+
+    if (!SigValidateFlowbitUse(de_ctx, s)) {
+        SCReturnInt(0);
+    }
+
+    if (DetectProtoFinalizeSignature(s) != 0)
+        SCReturnInt(0);
 
     int r = SigValidateFileHandling(s);
     if (r == 0) {
@@ -2935,15 +3559,15 @@ static Signature *SigInitHelper(
 
     if (sig->alproto != ALPROTO_UNKNOWN) {
         int override_needed = 0;
-        if (sig->proto.flags & DETECT_PROTO_ANY) {
-            sig->proto.flags &= ~DETECT_PROTO_ANY;
-            memset(sig->proto.proto, 0x00, sizeof(sig->proto.proto));
+        if (sig->init_data->proto.flags & DETECT_PROTO_ANY) {
+            sig->init_data->proto.flags &= ~DETECT_PROTO_ANY;
+            memset(sig->init_data->proto.proto, 0x00, sizeof(sig->init_data->proto.proto));
             override_needed = 1;
         } else {
             override_needed = 1;
             size_t s = 0;
-            for (s = 0; s < sizeof(sig->proto.proto); s++) {
-                if (sig->proto.proto[s] != 0x00) {
+            for (s = 0; s < sizeof(sig->init_data->proto.proto); s++) {
+                if (sig->init_data->proto.proto[s] != 0x00) {
                     override_needed = 0;
                     break;
                 }
@@ -2954,7 +3578,7 @@ static Signature *SigInitHelper(
          * overridden, we use the ip proto that has been configured
          * against the app proto in use. */
         if (override_needed)
-            AppLayerProtoDetectSupportedIpprotos(sig->alproto, sig->proto.proto);
+            AppLayerProtoDetectSupportedIpprotos(sig->alproto, sig->init_data->proto.proto);
     }
 
     /* set the packet and app layer flags, but only if the
@@ -3256,7 +3880,9 @@ static inline int DetectEngineSignatureIsDuplicate(DetectEngineCtx *de_ctx,
             sw_tmp.s = de_ctx->sig_list;
             sw_old = HashListTableLookup(de_ctx->dup_sig_hash_table,
                                          (void *)&sw_tmp, 0);
-            /* sw_old == NULL case is impossible */
+            /* sw_old == NULL case is impossible: every sig in sig_list
+             * must have a corresponding dup_sig_hash_table entry */
+            DEBUG_VALIDATE_BUG_ON(sw_old == NULL);
             sw_old->s_prev = sig;
         }
 
@@ -3291,6 +3917,7 @@ static inline int DetectEngineSignatureIsDuplicate(DetectEngineCtx *de_ctx,
         if (sw_temp.s != NULL) {
             sw_next = HashListTableLookup(de_ctx->dup_sig_hash_table,
                                           (void *)&sw_temp, 0);
+            DEBUG_VALIDATE_BUG_ON(sw_next == NULL);
             sw_next->s_prev = sw_dup->s_prev;
         }
         SigFree(de_ctx, sw_dup->s);
@@ -3321,6 +3948,7 @@ static inline int DetectEngineSignatureIsDuplicate(DetectEngineCtx *de_ctx,
         if (sw_temp.s != NULL) {
             sw_next = HashListTableLookup(de_ctx->dup_sig_hash_table,
                                           (void *)&sw_temp, 0);
+            DEBUG_VALIDATE_BUG_ON(sw_next == NULL);
             sw_next->s_prev = sw_dup->s_prev;
         }
         SigFree(de_ctx, sw_dup->s);
@@ -3336,6 +3964,7 @@ static inline int DetectEngineSignatureIsDuplicate(DetectEngineCtx *de_ctx,
         sw_tmp.s = de_ctx->sig_list;
         SigDuplWrapper *sw_old = HashListTableLookup(de_ctx->dup_sig_hash_table,
                                                      (void *)&sw_tmp, 0);
+        DEBUG_VALIDATE_BUG_ON(sw_old == NULL);
         if (sw_old->s != sw_dup->s) {
             // Link on top of the list if there was another element
             sw_old->s_prev = sig;
@@ -3628,6 +4257,845 @@ void DetectSetupParseRegexes(const char *parse_str, DetectParseRegex *detect_par
     if (!DetectSetupParseRegexesOpts(parse_str, detect_parse, 0)) {
         FatalError("pcre compile and study failed");
     }
+}
+
+static uint32_t AppPolicyHashFunc(HashTable *ht, void *data, uint16_t datalen)
+{
+    const struct DetectFirewallAppPolicy *p = data;
+    /* use a prime-mix hash */
+    uint32_t hash = p->alproto * 65537 + p->sub_state * 257 + p->progress * 5 +
+                    (p->direction == STREAM_TOSERVER);
+    hash ^= (hash >> 10) ^ (hash >> 20);
+    return hash % ht->array_size;
+}
+
+static char AppPolicyCompareFunc(void *data1, uint16_t datalen1, void *data2, uint16_t datalen2)
+{
+    const struct DetectFirewallAppPolicy *p1 = data1;
+    const struct DetectFirewallAppPolicy *p2 = data2;
+
+    if (p1 == NULL || p2 == NULL)
+        return 0;
+
+    return p1->direction == p2->direction && p1->alproto == p2->alproto &&
+           p1->sub_state == p2->sub_state && p1->progress == p2->progress;
+}
+
+static void AppPolicyHashFree(void *data)
+{
+    struct DetectFirewallAppPolicy *p = data;
+    Signature *s = p->alert_signature;
+    if (s != NULL) {
+        SCFree(s->msg);
+        SCFree(s);
+    }
+    SCFree(p);
+}
+
+const char *ActionScopeToString(enum ActionScope s)
+{
+    switch (s) {
+        case ACTION_SCOPE_PACKET:
+            return "packet";
+        case ACTION_SCOPE_FLOW:
+            return "flow";
+        case ACTION_SCOPE_HOOK:
+            return "hook";
+        case ACTION_SCOPE_TX:
+            return "tx";
+        case ACTION_SCOPE_AUTO:
+            return "auto";
+    }
+    DEBUG_VALIDATE_BUG_ON(1);
+    return "unknown";
+}
+
+void DetectFirewallPolicyToString(const struct DetectFirewallPolicy *p, char *out, size_t out_size)
+{
+    const char *as = ActionScopeToString(p->action_scope);
+    DEBUG_VALIDATE_BUG_ON(as == NULL);
+    if (as == NULL)
+        return;
+    if (p->action & ACTION_REJECT_ANY) {
+        if (p->action & ACTION_REJECT_DST) {
+            snprintf(out, out_size, "rejectdst:%s", as);
+        } else if (p->action & ACTION_REJECT_BOTH) {
+            snprintf(out, out_size, "rejectboth:%s", as);
+        } else {
+            snprintf(out, out_size, "rejectsrc:%s", as);
+        }
+    } else if (p->action & ACTION_DROP) {
+        snprintf(out, out_size, "drop:%s", as);
+    } else if (p->action & ACTION_ACCEPT) {
+        snprintf(out, out_size, "accept:%s", as);
+    } else {
+        DEBUG_VALIDATE_BUG_ON(1);
+    }
+    if (p->action & ACTION_PASS) {
+        if (p->action_scope == ACTION_SCOPE_FLOW) {
+            strlcat(out, ",pass:flow", out_size);
+        } else {
+            DEBUG_VALIDATE_BUG_ON(1);
+        }
+    }
+    if (p->action & ACTION_ALERT) {
+        strlcat(out, ",alert", out_size);
+    }
+}
+
+static int AddPktPolicySignature(struct DetectFirewallPolicies *fw_policies,
+        struct DetectFirewallPolicy *pol, enum DetectFirewallPacketPolicies pkt_pol)
+{
+    Signature *s = SCCalloc(1, sizeof(*s)); // SigAlloc does way more than we need
+    if (s == NULL)
+        return -1;
+    char msg[256];
+    switch (pkt_pol) {
+        case DETECT_FIREWALL_POLICY_PACKET_FILTER:
+            s->detect_table = DETECT_TABLE_PACKET_FILTER;
+            break;
+        case DETECT_FIREWALL_POLICY_PRE_FLOW:
+            s->detect_table = DETECT_TABLE_PACKET_PRE_FLOW;
+            break;
+        case DETECT_FIREWALL_POLICY_PRE_STREAM:
+            s->detect_table = DETECT_TABLE_PACKET_PRE_STREAM;
+            break;
+    }
+    snprintf(msg, sizeof(msg), "SURICATA FW default packet policy");
+    s->msg = SCStrdup(msg);
+    if (s->msg == NULL) {
+        SCFree(s);
+        return -1;
+    }
+    s->action = pol->action;
+    s->action_scope = pol->action_scope;
+    s->flags = SIG_FLAG_FIREWALL;
+    s->type = SIG_TYPE_PKT;
+    s->id = 2201000;
+    s->rev = 1;
+    s->gid = 1;
+    s->prio = 3;
+
+    fw_policies->pkt_policy_signatures[pkt_pol] = s;
+    SCLogDebug("added to array");
+    return 0;
+}
+
+static int AddAppPolicySignature(struct DetectFirewallAppPolicy *pol)
+{
+    Signature *s = SCCalloc(1, sizeof(*s)); // SigAlloc does way more than we need
+    if (s == NULL)
+        return -1;
+    char msg[256];
+    snprintf(msg, sizeof(msg), "SURICATA FW default app policy");
+    s->msg = SCStrdup(msg);
+    if (s->msg == NULL) {
+        SCFree(s);
+        return -1;
+    }
+    s->app_progress_hook = pol->progress;
+    s->sub_state = pol->sub_state;
+    s->action = pol->policy.action;
+    s->action_scope = pol->policy.action_scope;
+    s->alproto = pol->alproto;
+    s->flags = (pol->direction == STREAM_TOSERVER) ? SIG_FLAG_TOSERVER : SIG_FLAG_TOCLIENT;
+    s->flags |= SIG_FLAG_FIREWALL;
+    s->type = SIG_TYPE_APP_TX;
+    s->detect_table = DETECT_TABLE_APP_FILTER;
+    s->id = 2201001;
+    s->rev = 1;
+    s->gid = 1;
+    s->prio = 3;
+
+    pol->alert_signature = s;
+    SCLogDebug("added to hash");
+    return 0;
+}
+
+static int DoParsePolicy(const char *policy_name, struct DetectFirewallPolicy *pol)
+{
+    SCConfNode *policy_actions = SCConfGetNode(policy_name);
+    if (policy_actions == NULL) {
+        SCLogDebug("fw: no policy at %s", policy_name);
+        return 0;
+    }
+
+    uint8_t action = 0;
+    uint8_t action_scope = 0;
+    int idx = 0;
+    SCConfNode *paction = NULL;
+    TAILQ_FOREACH (paction, &policy_actions->head, next) {
+        SCLogDebug("fw: %s => %s", policy_name, paction->val);
+        if (SigParseActionDo(paction->val, idx, true, &action, &action_scope) < 0)
+            return -1;
+        idx++;
+    }
+
+    if (action & ACTION_CONFIG) {
+        SCLogError("%s: 'config' is not a valid default policy action", policy_name);
+        return -1;
+    }
+    pol->action = action;
+    pol->action_scope = action_scope;
+    return 1;
+}
+
+/**
+ * \brief Append a unique inheritance tier to the chain of firewall policies to query.
+ */
+static void ATTR_FMT_PRINTF(2, 3)
+        FirewallPolicyChainAdd(FirewallPolicyChain *chain, const char *fmt, ...)
+{
+    if (chain->len >= FW_POLICY_CHAIN_MAX) {
+        FatalError("too many firewall YAML config paths, max %u", FW_POLICY_CHAIN_MAX);
+    }
+    char *path = chain->path[chain->len];
+
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(path, FW_POLICY_YAML_PATH_MAX, fmt, ap);
+    va_end(ap);
+    if (r < 0) {
+        FatalError("%s: firewall YAML config path formatting failed", fmt);
+    }
+    if ((size_t)r >= FW_POLICY_YAML_PATH_MAX) {
+        FatalError("%s: firewall YAML config path too long", path);
+    }
+
+    for (uint8_t i = 0; i < chain->len; i++) {
+        if (strcmp(chain->path[i], path) == 0)
+            return;
+    }
+    chain->len++;
+}
+
+/**
+ * \brief Resolve a firewall policy from its config path chain.
+ *
+ * The first path in the chain that has a policy configured wins, with its
+ * action scope validated against the target hook class.
+ *
+ * \retval 1 a config source was used and stored in \p out
+ * \retval 0 no source present, \p out is unmodified
+ * \retval -1 parse error, e.g. an empty policy, or invalid scope for the target class
+ */
+
+static int ResolveFirewallPolicy(struct DetectFirewallPolicy *out,
+        enum DetectFirewallPolicyClass pol_class, const FirewallPolicyChain *chain)
+{
+    for (uint8_t i = 0; i < chain->len; i++) {
+        const char *path = chain->path[i];
+        struct DetectFirewallPolicy tmp = { 0 };
+        int r = DoParsePolicy(path, &tmp);
+        if (r < 0) {
+            return -1;
+        }
+        if (r == 1) {
+            if (tmp.action == 0) {
+                SCLogError("%s: policy is set but empty", path);
+                return -1;
+            }
+            if (!FirewallScopeValidForClass(tmp.action_scope, pol_class)) {
+                char hint[32]; // space to combine ActionScopeToString results
+                FirewallScopeHintForClass(pol_class, hint, sizeof(hint));
+                SCLogError("%s: action scope (\"%s\") is not valid. Valid scopes: %s", path,
+                        ActionScopeToString(tmp.action_scope), hint);
+                return -1;
+            }
+            *out = tmp;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void FirewallHookNameConvertUnderscoreToDash(const char *in, char *out, size_t out_size)
+{
+    if (strlcpy(out, in, out_size) >= out_size) {
+        FatalError("%s: firewall policy config name too long", in);
+    }
+    for (size_t i = 0; out[i] != '\0'; i++) {
+        if (out[i] == '_')
+            out[i] = '-';
+    }
+}
+
+/**
+ *  \brief Resolve and store one app-layer hook default policy.
+ *
+ *  Handles both plain hooks (\p sub_state_name NULL) and sub state hooks, which
+ *  only differ by an extra path segment.
+ */
+static int DoParseAppPolicy(const char *prefix, const AppProto app_proto, const uint8_t sub_state,
+        const char *sub_state_name, const char *hookname, const uint8_t state,
+        const uint8_t complete_state, const int direction,
+        struct DetectFirewallPolicies *fw_policies)
+{
+    const char *app_proto_str = AppProtoToStringRaw(app_proto);
+    if (app_proto_str == NULL) {
+        SCLogError("Unknown app proto %u", (unsigned)app_proto);
+        return -1;
+    }
+
+    const char *generic_hook = DetectFirewallAppGenericHookName(state, complete_state, direction);
+    char hook[FW_POLICY_YAML_PATH_NAME_MAX] = "";
+    if (hookname != NULL) {
+        FirewallHookNameConvertUnderscoreToDash(hookname, hook, sizeof(hook));
+    }
+
+    /* optional ".<sub state>" path segment, empty for plain hooks */
+    char sub[FW_POLICY_YAML_PATH_NAME_MAX + 1] = "";
+    if (sub_state_name != NULL) {
+        sub[0] = '.';
+        FirewallHookNameConvertUnderscoreToDash(sub_state_name, sub + 1, sizeof(sub) - 1);
+    }
+
+    FirewallPolicyChain chain = { .len = 0 };
+    if (hookname != NULL) {
+        /* <prefix>.app.<proto>[.<sub state>].<hook> */
+        FirewallPolicyChainAdd(&chain, "%s.app.%s%s.%s", prefix, app_proto_str, sub, hook);
+    }
+    if (generic_hook != NULL) {
+        /* <prefix>.app.<proto>[.<sub state>].<generic hook alias> */
+        FirewallPolicyChainAdd(&chain, "%s.app.%s%s.%s", prefix, app_proto_str, sub, generic_hook);
+    }
+    /* <prefix>.app.<proto>[.<sub state>].default-policy */
+    FirewallPolicyChainAdd(&chain, "%s.app.%s%s.default-policy", prefix, app_proto_str, sub);
+    /* <prefix>.app.<proto>.default-policy */
+    FirewallPolicyChainAdd(&chain, "%s.app.%s.default-policy", prefix, app_proto_str);
+    /* <prefix>.app.default-policy */
+    FirewallPolicyChainAdd(&chain, "%s.app.default-policy", prefix);
+    /* <prefix>.default-policy */
+    FirewallPolicyChainAdd(&chain, "%s.default-policy", prefix);
+
+    struct DetectFirewallAppPolicy *app_pol = SCCalloc(1, sizeof(*app_pol));
+    if (app_pol == NULL)
+        return -1;
+
+    app_pol->alproto = app_proto;
+    app_pol->sub_state = sub_state;
+    app_pol->progress = state;
+    app_pol->direction = (uint8_t)direction;
+    /* init to drop:flow by default, will be overwritten by ResolveFirewallPolicy if there
+     * is a config for this hook. */
+    app_pol->policy.action = ACTION_DROP;
+    app_pol->policy.action_scope = ACTION_SCOPE_FLOW;
+
+    int r = ResolveFirewallPolicy(&app_pol->policy, DETECT_FIREWALL_POLICY_CLASS_APP, &chain);
+    if (r < 0) {
+        SCFree(app_pol);
+        return -1;
+    }
+
+    if (HashTableAdd(fw_policies->app_policies, app_pol, 0) != 0) {
+        FatalError("internal error: insert policy into hash table");
+    }
+
+    /* for policies with an alert action, create a policy sig */
+    if (r == 1 && app_pol->policy.action & ACTION_ALERT) {
+        SCLogDebug("adding policy signature");
+        return AddAppPolicySignature(app_pol);
+    }
+
+    return r;
+}
+
+/** \brief allocate and initialize to default values the policies table */
+int DetectFirewallInitDefaultPolicies(DetectEngineCtx *de_ctx)
+{
+    struct DetectFirewallPolicies *fw_policies = SCCalloc(1, sizeof(*fw_policies));
+    if (fw_policies == NULL)
+        return -1;
+    fw_policies->app_policies =
+            HashTableInit(512, AppPolicyHashFunc, AppPolicyCompareFunc, AppPolicyHashFree);
+    if (fw_policies->app_policies == NULL) {
+        SCFree(fw_policies);
+        return -1;
+    }
+
+    fw_policies->pkt[DETECT_FIREWALL_POLICY_PACKET_FILTER].action = ACTION_DROP;
+    fw_policies->pkt[DETECT_FIREWALL_POLICY_PACKET_FILTER].action_scope = ACTION_SCOPE_PACKET;
+
+    fw_policies->pkt[DETECT_FIREWALL_POLICY_PRE_FLOW].action = ACTION_ACCEPT;
+    fw_policies->pkt[DETECT_FIREWALL_POLICY_PRE_FLOW].action_scope = ACTION_SCOPE_HOOK;
+
+    fw_policies->pkt[DETECT_FIREWALL_POLICY_PRE_STREAM].action = ACTION_ACCEPT;
+    fw_policies->pkt[DETECT_FIREWALL_POLICY_PRE_STREAM].action_scope = ACTION_SCOPE_HOOK;
+
+    de_ctx->fw_policies = fw_policies;
+    return 0;
+}
+
+/**
+ *  \brief Resolve and store one packet-hook default policy.
+ */
+static int DetectFirewallLoadPacketPolicy(struct DetectFirewallPolicies *fw_policies,
+        const char *prefix, enum DetectFirewallPacketPolicies id, const char *leaf)
+{
+    /* inheritance tiers, most specific first */
+    FirewallPolicyChain chain = { .len = 0 };
+    /* <prefix>.packet.<hook> */
+    FirewallPolicyChainAdd(&chain, "%s.packet.%s", prefix, leaf);
+    /* <prefix>.packet.default-policy */
+    FirewallPolicyChainAdd(&chain, "%s.packet.default-policy", prefix);
+    /* <prefix>.default-policy */
+    FirewallPolicyChainAdd(&chain, "%s.default-policy", prefix);
+
+    const enum DetectFirewallPolicyClass pol_class =
+            (id == DETECT_FIREWALL_POLICY_PRE_FLOW) ? DETECT_FIREWALL_POLICY_CLASS_PACKET_PRE_FLOW
+                                                    : DETECT_FIREWALL_POLICY_CLASS_PACKET;
+    struct DetectFirewallPolicy *pol = &fw_policies->pkt[id]; // built-in default
+    int r = ResolveFirewallPolicy(pol, pol_class, &chain);
+    if (r < 0) {
+        return -1;
+    }
+    if (r == 1 && (pol->action & ACTION_ALERT)) {
+        return AddPktPolicySignature(fw_policies, pol, id);
+    }
+    return 0;
+}
+
+/**
+ * \brief Load the packet-hook default policies.
+ */
+static int DetectFirewallLoadPacketPolicies(
+        struct DetectFirewallPolicies *fw_policies, const char *prefix)
+{
+    if (DetectFirewallLoadPacketPolicy(
+                fw_policies, prefix, DETECT_FIREWALL_POLICY_PACKET_FILTER, "filter") < 0)
+        return -1;
+    if (DetectFirewallLoadPacketPolicy(
+                fw_policies, prefix, DETECT_FIREWALL_POLICY_PRE_FLOW, "pre-flow") < 0)
+        return -1;
+    if (DetectFirewallLoadPacketPolicy(
+                fw_policies, prefix, DETECT_FIREWALL_POLICY_PRE_STREAM, "pre-stream") < 0)
+        return -1;
+    return 0;
+}
+
+/**
+ * State keys renamed in this release, for a migration hint in the
+ * warning below. Deliberately name-based only: the check itself is
+ * alproto-generic and must not reference specific protocols.
+ */
+struct FwPolicyStateRenameHint {
+    AppProto proto;
+    const char *old_name;
+    const char *new_name;
+};
+/* hints are scoped per protocol (TLS only for now): a hint only makes a
+ * key an error under the section of the protocol that renamed it, so a
+ * cross-protocol typo stays a plain warning */
+static const struct FwPolicyStateRenameHint g_fw_policy_state_rename_hints[] = {
+    /* ssh: the state scale was rebuilt; the parked long-banner state
+     * (banner-wait-eol) was removed - the banner state plus the
+     * one-shot ssh.long_banner event cover it */
+    { ALPROTO_SSH, "request-in-progress", "request-banner" },
+    { ALPROTO_SSH, "request-banner-wait-eol", "request-banner" },
+    { ALPROTO_SSH, "request-banner-done", "request-kex" },
+    { ALPROTO_SSH, "request-finished", "request-session" },
+    { ALPROTO_SSH, "response-in-progress", "response-banner" },
+    { ALPROTO_SSH, "response-banner-wait-eol", "response-banner" },
+    { ALPROTO_SSH, "response-banner-done", "response-kex" },
+    { ALPROTO_SSH, "response-finished", "response-session" },
+    { ALPROTO_TLS, "client-in-progress", "client-started" },
+    { ALPROTO_TLS, "client-hello-done", "client-hello" },
+    { ALPROTO_TLS, "client-cert-done", "client-cert" },
+    { ALPROTO_TLS, "client-handshake-done", "client-data" },
+    { ALPROTO_TLS, "server-in-progress", "server-started" },
+    { ALPROTO_TLS, "server-hello-done", "server-data" },
+    { ALPROTO_TLS, "server-cert-done", "server-cert" },
+    { ALPROTO_TLS, "server-handshake-done", "server-data" },
+};
+
+/**
+ * \brief Check whether a firewall policy key is valid for a state lookup
+ *
+ * Valid keys are the non-state policy keys (the default-policy fallback
+ * and the generic hook aliases, see DetectFirewallAppGenericHookName)
+ * and the keys matching a current state name. State names are checked
+ * by mirroring the state enumeration of DetectFirewallLoadDefaultPolicies
+ * (the source of truth for which config keys the loader consults).
+ * The per-protocol GetStateIdByName callbacks are not usable here:
+ * they are not registered for every protocol and they know nothing
+ * about sub-state state tables.
+ *
+ * \param a App proto
+ * \param sub_state_name Sub-state name, NULL for the plain state table
+ * \param key Policy key as written in the config (dash form)
+ *
+ * \retval true If the key is a non-state policy key or matches a
+ *              current state name in either direction
+ */
+/* the non-state keys the policy loader consults directly (possibly with a
+ * mapping value); not states, not sub-state sections */
+static bool FwPolicyKeyIsNonState(const char *key)
+{
+    return strcmp(key, "default-policy") == 0 || strcmp(key, "request-started") == 0 ||
+           strcmp(key, "response-started") == 0 || strcmp(key, "request-complete") == 0 ||
+           strcmp(key, "response-complete") == 0;
+}
+
+static bool FwPolicyStateKeyIsKnown(AppProto a, const char *sub_state_name, const char *key)
+{
+    /* non-state keys of the policy config */
+    if (FwPolicyKeyIsNonState(key)) {
+        return true;
+    }
+
+    /* the two flow directions; not a contiguous range */
+    const uint8_t dirs[2] = { STREAM_TOSERVER, STREAM_TOCLIENT };
+
+    if (sub_state_name == NULL) {
+        for (size_t d = 0; d < 2; d++) {
+            const uint8_t complete = AppLayerParserGetStateProgressCompletionStatus(a, dirs[d]);
+            for (uint8_t state = 0; state <= complete; state++) {
+                /* the state name tables do not vary per ipproto for the
+                 * app-layer protocols; IPPROTO_TCP is a representative
+                 * value */
+                const char *name = AppLayerParserGetStateNameById(IPPROTO_TCP, a, state, dirs[d]);
+                if (name == NULL) {
+                    continue;
+                }
+                char dash[FW_POLICY_YAML_PATH_NAME_MAX + 1];
+                FirewallHookNameConvertUnderscoreToDash(name, dash, sizeof(dash));
+                if (strcmp(dash, key) == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    const uint8_t max_sub_state = AppLayerParserGetMaxSubState(a);
+    for (uint8_t s = 1; s <= max_sub_state; s++) {
+        const char *sub_name = AppLayerParserGetSubStateName(a, s);
+        if (sub_name == NULL || strcmp(sub_name, sub_state_name) != 0) {
+            continue;
+        }
+        const uint8_t max_state = AppLayerParserGetSubStateCompletion(a, s);
+        for (size_t d = 0; d < 2; d++) {
+            for (uint8_t state = 0; state <= max_state; state++) {
+                const char *name = AppLayerParserGetSubStateProgressName(a, s, state, dirs[d]);
+                if (name == NULL) {
+                    continue;
+                }
+                char dash[FW_POLICY_YAML_PATH_NAME_MAX + 1];
+                FirewallHookNameConvertUnderscoreToDash(name, dash, sizeof(dash));
+                if (strcmp(dash, key) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * \brief Warn about firewall policy keys that match no current state
+ *
+ * DoParseAppPolicy only consults keys matching the current state name
+ * table, so keys for renamed or removed states are silently ignored
+ * and the state falls back to the implicit default policy. Walk the
+ * config node once and report on load: keys known to be renamed states
+ * are errors, other unmatched keys a warning. The caller aggregates the
+ * per-node counts and aborts init (init-failure-fatal) only after every
+ * protocol section has been reported.
+ *
+ * \param prefix Config path prefix for the protocol node
+ * \param a App proto
+ * \param sub_state_name Sub-state name, NULL for the plain state table
+ *
+ * \retval 0 No known-wrong keys in the node
+ * \retval >0 Number of keys known to be renamed states
+ */
+/* a section (mapping) has at least one child with a non-numeric name;
+ * list values hang decimal-named children ("0", "1", ...) off the key */
+static bool FirewallPolicyNodeIsMapping(const SCConfNode *node)
+{
+    SCConfNode *c;
+
+    TAILQ_FOREACH (c, &node->head, next) {
+        if (c->name == NULL) {
+            continue;
+        }
+        for (const char *p = c->name; *p; p++) {
+            if (*p < '0' || *p > '9') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* the yaml loader hangs list values off the key node as children named
+ * "0", "1", ...; such nodes are not sections */
+static bool FirewallPolicyNodeIsList(const SCConfNode *node)
+{
+    SCConfNode *c;
+
+    if (TAILQ_EMPTY(&node->head)) {
+        return false;
+    }
+    TAILQ_FOREACH (c, &node->head, next) {
+        if (c->name == NULL) {
+            return false;
+        }
+        for (const char *p = c->name; *p; p++) {
+            if (*p < '0' || *p > '9') {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int WarnUnmatchedFirewallPolicyStateKeys(
+        const char *prefix, AppProto a, const char *sub_state_name)
+{
+    const char *proto = AppProtoToStringRaw(a);
+    if (proto == NULL) {
+        return 0;
+    }
+
+    char sub[FW_POLICY_YAML_PATH_NAME_MAX + 1] = "";
+    if (sub_state_name != NULL) {
+        sub[0] = '.';
+        FirewallHookNameConvertUnderscoreToDash(sub_state_name, sub + 1, sizeof(sub) - 1);
+    }
+    /* exact-size path: a fixed buffer could truncate long prefixes, and a
+     * truncated lookup would silently skip the check */
+    const size_t path_len = strlen(prefix) + strlen(proto) + strlen(sub) + 6;
+    char *path = SCMalloc(path_len);
+    if (path == NULL) {
+        return 0;
+    }
+    snprintf(path, path_len, "%s.app.%s%s", prefix, proto, sub);
+
+    SCConfNode *node = SCConfGetNode(path);
+    if (node == NULL) {
+        SCFree(path);
+        return 0;
+    }
+
+    SCConfNode *c;
+    int known_wrong_keys = 0;
+    TAILQ_FOREACH (c, &node->head, next) {
+        if (c->name == NULL) {
+            continue;
+        }
+
+        if (sub_state_name == NULL) {
+            /* a sub-state section or policy list is not a plain key; it is
+             * checked with its own sub_state_name. Only children-bearing
+             * nodes count: a scalar key named like a sub-state (e.g.
+             * app.http2.stream: accept) is never consulted by the loader
+             * and must fall through to the warning below */
+            bool is_sub_state_section = false;
+            if (c->head.tqh_first != NULL) {
+                for (uint8_t s = 1; s <= AppLayerParserGetMaxSubState(a); s++) {
+                    const char *sn = AppLayerParserGetSubStateName(a, s);
+                    if (sn == NULL) {
+                        continue;
+                    }
+                    char dash[FW_POLICY_YAML_PATH_NAME_MAX + 1];
+                    FirewallHookNameConvertUnderscoreToDash(sn, dash, sizeof(dash));
+                    if (strcmp(dash, c->name) == 0)
+                        is_sub_state_section = true;
+                }
+            }
+            if (is_sub_state_section)
+                continue;
+            /* any other section is reported by the sub-state section
+             * check, not as a state key */
+            if (AppLayerParserSupportsSubStates(a) && FirewallPolicyNodeIsMapping(c)) {
+                continue;
+            }
+        }
+
+        /* the plain node of a sub-state protocol is only consulted by
+         * the loader for default-policy: state names and the generic
+         * hook aliases are read under the sub-state sections only */
+        const bool consulted = (sub_state_name != NULL || !AppLayerParserSupportsSubStates(a) ||
+                                strcmp(c->name, "default-policy") == 0);
+        if (consulted && FwPolicyStateKeyIsKnown(a, sub_state_name, c->name)) {
+            continue;
+        }
+
+        const char *hint = NULL;
+        for (size_t i = 0; i < ARRAY_SIZE(g_fw_policy_state_rename_hints); i++) {
+            if (g_fw_policy_state_rename_hints[i].proto == a &&
+                    strcmp(c->name, g_fw_policy_state_rename_hints[i].old_name) == 0) {
+                hint = g_fw_policy_state_rename_hints[i].new_name;
+                break;
+            }
+        }
+        if (hint) {
+            /* a key known to be a renamed state is a definite error, not
+             * just a fallback to the default policy */
+            SCLogError("firewall policy: key '%s' under %s matches no %s state: "
+                       "a state previously named '%s' was renamed to '%s' "
+                       "in this release - use the new name",
+                    c->name, path, proto, c->name, hint);
+            known_wrong_keys++;
+        } else {
+            SCLogWarning("firewall policy: key '%s' under %s matches no %s state "
+                         "and is ignored",
+                    c->name, path, proto);
+        }
+    }
+    SCFree(path);
+    return known_wrong_keys;
+}
+
+int DetectFirewallLoadDefaultPolicies(DetectEngineCtx *de_ctx)
+{
+    char prefix[96] = "firewall.policies";
+    if (strlen(de_ctx->config_prefix) > 0) {
+        snprintf(prefix, sizeof(prefix), "%s.firewall.policies", de_ctx->config_prefix);
+    }
+
+    struct DetectFirewallPolicies *fw_policies = de_ctx->fw_policies;
+    if (fw_policies == NULL)
+        return -1;
+
+    if (DetectFirewallLoadPacketPolicies(fw_policies, prefix) < 0)
+        return -1;
+
+    int known_wrong_keys = 0;
+    for (AppProto a = 0; a < g_alproto_max; a++) {
+        if (!AppProtoIsValid(a))
+            continue;
+
+        if (AppLayerParserSupportsSubStates(a)) {
+            uint8_t max_sub_state = AppLayerParserGetMaxSubState(a);
+            SCLogDebug("%s: max sub state for %u is %u", AppProtoToString(a), a, max_sub_state);
+            for (uint8_t s = 1; s <= max_sub_state; s++) {
+                SCLogDebug("%s: checking sub state %u", AppProtoToString(a), s);
+
+                const char *sub_state_name = AppLayerParserGetSubStateName(a, s);
+                if (sub_state_name == NULL)
+                    continue;
+
+                // iterate the states belonging to the sub state
+                const uint8_t max_state = AppLayerParserGetSubStateCompletion(
+                        a, s); // TODO allow different completion per direction?
+                /* to_server */
+                for (uint8_t state = 0; state <= max_state; state++) {
+                    SCLogDebug("protocol %s: sub state:%s state:%u", AppProtoToString(a),
+                            sub_state_name, state);
+                    const char *state_name =
+                            AppLayerParserGetSubStateProgressName(a, s, state, STREAM_TOSERVER);
+                    BUG_ON(state_name == NULL);
+                    SCLogDebug("protocol %s: sub state:%s state:%s", AppProtoToString(a),
+                            sub_state_name, state_name);
+                    if (DoParseAppPolicy(prefix, a, s, sub_state_name, state_name, state, max_state,
+                                STREAM_TOSERVER, fw_policies) < 0)
+                        return -1;
+                }
+                /* to_client */
+                for (uint8_t state = 0; state <= max_state; state++) {
+                    SCLogDebug("protocol %s: to_client: sub state:%s state:%u", AppProtoToString(a),
+                            sub_state_name, state);
+                    const char *state_name =
+                            AppLayerParserGetSubStateProgressName(a, s, state, STREAM_TOCLIENT);
+                    BUG_ON(state_name == NULL);
+                    SCLogDebug("protocol %s: to_client: sub state:%s state:%s", AppProtoToString(a),
+                            sub_state_name, state_name);
+                    if (DoParseAppPolicy(prefix, a, s, sub_state_name, state_name, state, max_state,
+                                STREAM_TOCLIENT, fw_policies) < 0)
+                        return -1;
+                }
+
+                known_wrong_keys += WarnUnmatchedFirewallPolicyStateKeys(prefix, a, sub_state_name);
+            }
+
+            /* a sub-state section that matches no known sub-state name is
+             * silently ignored by the loader; report it instead */
+            {
+                const char *proto_name = AppProtoToStringRaw(a);
+                if (proto_name != NULL) {
+                    const size_t path_len = strlen(prefix) + 5 + strlen(proto_name) + 1;
+                    char *proto_path = SCMalloc(path_len);
+                    if (proto_path != NULL) {
+                        snprintf(proto_path, path_len, "%s.app.%s", prefix, proto_name);
+                        SCConfNode *proto_node = SCConfGetNode(proto_path);
+                        if (proto_node != NULL) {
+                            SCConfNode *sc;
+                            TAILQ_FOREACH (sc, &proto_node->head, next) {
+                                /* leaf keys and list values (e.g. the
+                                 * default-policy list) are not sections;
+                                 * the consulted non-state keys (default-policy,
+                                 * the generic hook aliases) are consulted
+                                 * directly by the loader, possibly with a
+                                 * mapping value, and are not sub-state
+                                 * sections either */
+                                if (sc->name == NULL || sc->head.tqh_first == NULL ||
+                                        FirewallPolicyNodeIsList(sc) ||
+                                        FwPolicyKeyIsNonState(sc->name)) {
+                                    continue;
+                                }
+                                bool known_section = false;
+                                for (uint8_t s2 = 1; s2 <= max_sub_state; s2++) {
+                                    const char *sn = AppLayerParserGetSubStateName(a, s2);
+                                    if (sn == NULL) {
+                                        continue;
+                                    }
+                                    char dash[FW_POLICY_YAML_PATH_NAME_MAX + 1];
+                                    FirewallHookNameConvertUnderscoreToDash(sn, dash, sizeof(dash));
+                                    if (strcmp(dash, sc->name) == 0) {
+                                        known_section = true;
+                                        break;
+                                    }
+                                }
+                                if (!known_section) {
+                                    SCLogWarning("firewall policy: sub-state section '%s' "
+                                                 "under %s matches no %s sub-state and is "
+                                                 "ignored",
+                                            sc->name, proto_path, proto_name);
+                                }
+                            }
+                        }
+                        SCFree(proto_path);
+                    }
+                }
+            }
+            /* the plain node is not read by the loader for sub-state
+             * protocols either; check it the same way */
+            known_wrong_keys += WarnUnmatchedFirewallPolicyStateKeys(prefix, a, NULL);
+        } else {
+            const uint8_t complete_state_ts =
+                    (const uint8_t)AppLayerParserGetStateProgressCompletionStatus(
+                            a, STREAM_TOSERVER);
+            for (uint8_t state = 0; state <= complete_state_ts; state++) {
+                const char *name =
+                        AppLayerParserGetStateNameById(IPPROTO_TCP, a, state, STREAM_TOSERVER);
+                if (DoParseAppPolicy(prefix, a, 0, NULL, name, state, complete_state_ts,
+                            STREAM_TOSERVER, fw_policies) < 0)
+                    return -1;
+            }
+            const uint8_t complete_state_tc =
+                    (const uint8_t)AppLayerParserGetStateProgressCompletionStatus(
+                            a, STREAM_TOCLIENT);
+            for (uint8_t state = 0; state <= complete_state_tc; state++) {
+                const char *name =
+                        AppLayerParserGetStateNameById(IPPROTO_TCP, a, state, STREAM_TOCLIENT);
+                if (DoParseAppPolicy(prefix, a, 0, NULL, name, state, complete_state_tc,
+                            STREAM_TOCLIENT, fw_policies) < 0)
+                    return -1;
+            }
+
+            known_wrong_keys += WarnUnmatchedFirewallPolicyStateKeys(prefix, a, NULL);
+        }
+    }
+    if (known_wrong_keys) {
+        /* every section has been reported by now; abort under
+         * init-failure-fatal, without it this downgrades to a warning */
+        FatalErrorOnInit("firewall policy: %d key(s) match no state and are "
+                         "known to be renamed - fix the keys and retry",
+                known_wrong_keys);
+    }
+    return 0;
 }
 
 /*
@@ -4808,52 +6276,30 @@ static int SigParseTestNegation01 (void)
  */
 static int SigParseTestNegation02 (void)
 {
-    int result = 0;
-    DetectEngineCtx *de_ctx;
-    Signature *s=NULL;
-
-    de_ctx = DetectEngineCtxInit();
-    if (de_ctx == NULL)
-        goto end;
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
     de_ctx->flags |= DE_QUIET;
-
-    s = SigInit(de_ctx,"alert tcp any !any -> any any (msg:\"SigTest41-02 src ip is !any \"; classtype:misc-activity; sid:410002; rev:1;)");
-    if (s != NULL) {
-        SigFree(de_ctx, s);
-        goto end;
-    }
-
-    result = 1;
-end:
-    if (de_ctx != NULL)
-        DetectEngineCtxFree(de_ctx);
-    return result;
+    Signature *s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any !any -> any any (msg:\"SigTest41-02 src ip is !any \"; "
+            "classtype:misc-activity; sid:410002; rev:1;)");
+    FAIL_IF_NOT_NULL(s);
+    DetectEngineCtxFree(de_ctx);
+    PASS;
 }
 /**
  * \test check that we don't allow invalid negation options
  */
 static int SigParseTestNegation03 (void)
 {
-    int result = 0;
-    DetectEngineCtx *de_ctx;
-    Signature *s=NULL;
-
-    de_ctx = DetectEngineCtxInit();
-    if (de_ctx == NULL)
-        goto end;
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
     de_ctx->flags |= DE_QUIET;
-
-    s = SigInit(de_ctx,"alert tcp any any -> any [80:!80] (msg:\"SigTest41-03 dst port [80:!80] \"; classtype:misc-activity; sid:410003; rev:1;)");
-    if (s != NULL) {
-        SigFree(de_ctx, s);
-        goto end;
-    }
-
-    result = 1;
-end:
-    if (de_ctx != NULL)
-        DetectEngineCtxFree(de_ctx);
-    return result;
+    Signature *s = DetectEngineAppendSig(de_ctx,
+            "alert tcp any any -> any [80:!80] (msg:\"SigTest41-03 dst port [80:!80] \"; "
+            "classtype:misc-activity; sid:410003; rev:1;)");
+    FAIL_IF_NOT_NULL(s);
+    DetectEngineCtxFree(de_ctx);
+    PASS;
 }
 /**
  * \test check that we don't allow invalid negation options
@@ -5112,26 +6558,16 @@ end:
  */
 static int SigParseTestAppLayerTLS03(void)
 {
-    int result = 0;
-    DetectEngineCtx *de_ctx;
-    Signature *s=NULL;
-
-    de_ctx = DetectEngineCtxInit();
-    if (de_ctx == NULL)
-        goto end;
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
+    FAIL_IF_NULL(de_ctx);
     de_ctx->flags |= DE_QUIET;
 
-    s = SigInit(de_ctx,"alert tls any any -> any any (msg:\"SigParseTestAppLayerTLS03 \"; tls.version:2.5; sid:410006; rev:1;)");
-    if (s != NULL) {
-        SigFree(de_ctx, s);
-        goto end;
-    }
-
-    result = 1;
-end:
-    if (de_ctx != NULL)
-        DetectEngineCtxFree(de_ctx);
-    return result;
+    Signature *s = DetectEngineAppendSig(de_ctx,
+            "alert tls any any -> any any (msg:\"SigParseTestAppLayerTLS03 \"; "
+            "tls.version:2.5; sid:410006; rev:1;)");
+    FAIL_IF_NOT_NULL(s);
+    DetectEngineCtxFree(de_ctx);
+    PASS;
 }
 
 static int SigParseTestUnbalancedQuotes01(void)

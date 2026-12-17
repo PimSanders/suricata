@@ -47,9 +47,9 @@
 
 #include "util-profiling.h"
 #include "util-validate.h"
-#include "util-time.h"
 #include "tmqh-packetpool.h"
 
+#include "flow-callbacks.h"
 #include "flow-util.h"
 #include "flow-manager.h"
 #include "flow-timeout.h"
@@ -72,8 +72,6 @@ typedef struct FlowWorkerThreadData_ {
     };
 
     SC_ATOMIC_DECLARE(DetectEngineThreadCtxPtr, detect_thread);
-
-    SC_ATOMIC_DECLARE(bool, flush_ack);
 
     void *output_thread; /* Output thread data. */
     void *output_thread_flow; /* Output thread data. */
@@ -165,8 +163,10 @@ static void CheckWorkQueue(ThreadVars *tv, FlowWorkerThreadData *fw, FlowTimeout
         f->flow_end_flags |= FLOW_END_FLAG_TIMEOUT; //TODO emerg
 
         if (f->proto == IPPROTO_TCP) {
-            if (!(f->flags & (FLOW_TIMEOUT_REASSEMBLY_DONE | FLOW_ACTION_DROP)) &&
-                    !FlowIsBypassed(f) && FlowNeedsReassembly(f) && f->ffr != 0) {
+            /* an IDS drop does not end the app layer, so keep the final flush */
+            const bool drop_ends = (f->flags & FLOW_ACTION_DROP) != 0 && EngineModeIsIPS();
+            if (!(f->flags & FLOW_TIMEOUT_REASSEMBLY_DONE) && !drop_ends && !FlowIsBypassed(f) &&
+                    FlowNeedsReassembly(f) && f->ffr != 0) {
                 /* read detect thread in case we're doing a reload */
                 void *detect_thread = SC_ATOMIC_GET(fw->detect_thread);
                 int cnt = FlowFinish(tv, f, fw, detect_thread);
@@ -187,6 +187,7 @@ static void CheckWorkQueue(ThreadVars *tv, FlowWorkerThreadData *fw, FlowTimeout
         }
         StatsCounterDecr(&tv->stats, fw->dtv->counter_flow_active);
 
+        SCFlowRunFinishCallbacks(tv, f);
         FlowClearMemory (f, f->protomap);
         FLOWLOCK_UNLOCK(f);
 
@@ -371,7 +372,7 @@ static inline void FlowWorkerStreamTCPUpdate(ThreadVars *tv, FlowWorkerThreadDat
     if (det_ctx != NULL && det_ctx->de_ctx->PreStreamHook != NULL) {
         const uint8_t action = det_ctx->de_ctx->PreStreamHook(tv, det_ctx, p);
         if (action & ACTION_DROP) {
-            PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_STREAM_PRE_HOOK);
+            PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FW_STREAM_PRE_HOOK);
             return;
         }
     }
@@ -429,7 +430,11 @@ static inline void FlowWorkerStreamTCPUpdate(ThreadVars *tv, FlowWorkerThreadDat
     }
     if (FlowChangeProto(p->flow) && p->flow->flags & FLOW_ACTION_DROP) {
         // in case f->flags & FLOW_ACTION_DROP was set by one of the dequeued packets
-        PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FLOW_DROP);
+        if (p->flow->flags & FLOW_ACTION_BY_FIREWALL) {
+            PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FW_FLOW_DROP);
+        } else {
+            PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FLOW_DROP);
+        }
     }
 }
 
@@ -567,20 +572,11 @@ static TmEcode FlowWorker(ThreadVars *tv, Packet *p, void *data)
 
     SCLogDebug("packet %" PRIu64, PcapPacketCntGet(p));
 
-    if ((PKT_IS_FLUSHPKT(p))) {
-        SCLogDebug("thread %s flushing", tv->printable_name);
-        OutputLoggerFlush(tv, p, fw->output_thread);
-        /* Ack if a flush was requested */
-        bool notset = false;
-        SC_ATOMIC_CAS(&fw->flush_ack, notset, true);
-        return TM_ECODE_OK;
-    }
-
     /* handle Flow */
     if (det_ctx != NULL && det_ctx->de_ctx->PreFlowHook != NULL) {
         const uint8_t action = det_ctx->de_ctx->PreFlowHook(tv, det_ctx, p);
         if (action & ACTION_DROP) {
-            PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FLOW_PRE_HOOK);
+            PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_FW_FLOW_PRE_HOOK);
             goto pre_flow_drop;
         }
     }
@@ -680,6 +676,9 @@ pre_flow_drop:
         DEBUG_ASSERT_FLOW_LOCKED(p->flow);
 
         if (FlowIsBypassed(p->flow)) {
+            /* the tx loggers already ran for a pending flush (OutputLoggerLog
+             * above): clear the flag and free the app layer */
+            p->flow->flags &= ~FLOW_APP_LAYER_FLUSH_PENDING;
             FlowCleanupAppLayer(p->flow);
             if (p->proto == IPPROTO_TCP) {
                 StreamTcpSessionCleanup(p->flow->protoctx);
@@ -698,8 +697,11 @@ pre_flow_drop:
             FramesPrune(p->flow, p);
         }
 
-        if ((PKT_IS_PSEUDOPKT(p)) ||
-                (p->flow->flags & (FLOW_TS_APP_UPDATED | FLOW_TC_APP_UPDATED))) {
+        /* Detect skips the tx walk for ICMP errors (p->proto != flow proto),
+         * so they must not run the tx/file cleanup either */
+        if (p->proto == p->flow->proto &&
+                ((PKT_IS_PSEUDOPKT(p)) ||
+                        (p->flow->flags & (FLOW_TS_APP_UPDATED | FLOW_TC_APP_UPDATED)))) {
             if ((p->flags & PKT_STREAM_EST) || p->proto != IPPROTO_TCP) {
                 if (PKT_IS_TOSERVER(p)) {
                     if (PKT_IS_PSEUDOPKT(p) || (p->flow->flags & (FLOW_TS_APP_UPDATED))) {
@@ -757,18 +759,6 @@ void *FlowWorkerGetDetectCtxPtr(void *flow_worker)
 void *FlowWorkerGetThreadData(void *flow_worker)
 {
     return (FlowWorkerThreadData *)flow_worker;
-}
-
-bool FlowWorkerGetFlushAck(void *flow_worker)
-{
-    FlowWorkerThreadData *fw = flow_worker;
-    return SC_ATOMIC_GET(fw->flush_ack) == true;
-}
-
-void FlowWorkerSetFlushAck(void *flow_worker)
-{
-    FlowWorkerThreadData *fw = flow_worker;
-    SC_ATOMIC_SET(fw->flush_ack, false);
 }
 
 const char *ProfileFlowWorkerIdToString(enum ProfileFlowWorkerId fwi)

@@ -1,4 +1,4 @@
-/* Copyright (C) 2022-2025 Open Information Security Foundation
+/* Copyright (C) 2022-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -163,6 +163,7 @@ void ExceptionPolicyApply(Packet *p, enum ExceptionPolicy policy, enum PacketDro
             SCLogDebug("EXCEPTION_POLICY_DROP_FLOW");
             if (p->flow) {
                 p->flow->flags |= FLOW_ACTION_DROP;
+                p->flow->flags |= FLOW_ACTION_BY_EXCEPTION_POLICY;
                 FlowSetNoPayloadInspectionFlag(p->flow);
                 StreamTcpDisableAppLayer(p->flow);
             }
@@ -390,7 +391,7 @@ void ExceptionPolicySetStatsCounters(ThreadVars *tv, ExceptionPolicyCounters *co
     }
 }
 
-#ifndef DEBUG
+#ifndef QA_SIMULATION
 
 int ExceptionSimulationCommandLineParser(const char *name, const char *arg)
 {

@@ -35,7 +35,6 @@
 #include "detect-parse.h"
 
 #include "util-byte.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 #include "util-debug.h"
 #include "detect-engine-build.h"
@@ -82,7 +81,8 @@ void DetectDetectionFilterRegister(void)
     sigmatch_table[DETECT_DETECTION_FILTER].RegisterTests = DetectDetectionFilterRegisterTests;
 #endif
     /* this is compatible to ip-only signatures */
-    sigmatch_table[DETECT_DETECTION_FILTER].flags |= SIGMATCH_IPONLY_COMPAT;
+    sigmatch_table[DETECT_DETECTION_FILTER].flags |=
+            SIGMATCH_IPONLY_COMPAT | SIGMATCH_BAN_FIREWALL_RULE;
 
     DetectSetupParseRegexes(PARSE_REGEX, &parse_regex);
 }
@@ -254,10 +254,10 @@ static int DetectDetectionFilterSetup(DetectEngineCtx *de_ctx, Signature *s, con
 
     /* unique_on requires a ported L4 protocol: tcp/udp/sctp */
     if (df->unique_on != DF_UNIQUE_NONE) {
-        const int has_tcp = DetectProtoContainsProto(&s->proto, IPPROTO_TCP);
-        const int has_udp = DetectProtoContainsProto(&s->proto, IPPROTO_UDP);
-        const int has_sctp = DetectProtoContainsProto(&s->proto, IPPROTO_SCTP);
-        if (!(has_tcp || has_udp || has_sctp) || (s->proto.flags & DETECT_PROTO_ANY)) {
+        const bool has_tcp = DetectProtoHasExplicitProto(&s->init_data->proto, IPPROTO_TCP);
+        const bool has_udp = DetectProtoHasExplicitProto(&s->init_data->proto, IPPROTO_UDP);
+        const bool has_sctp = DetectProtoHasExplicitProto(&s->init_data->proto, IPPROTO_SCTP);
+        if (!(has_tcp || has_udp || has_sctp)) {
             SCLogError("detection_filter unique_on requires protocol tcp/udp/sctp");
             goto error;
         }
@@ -297,7 +297,6 @@ static void DetectDetectionFilterFree(DetectEngineCtx *de_ctx, void *df_ptr)
 #include "detect-engine-mpm.h"
 #include "detect-engine-threshold.h"
 #include "detect-engine-alert.h"
-#include "util-time.h"
 #include "util-hashlist.h"
 #include "action-globals.h"
 #include "packet.h"

@@ -34,7 +34,6 @@
 #include "output.h"
 
 #include "util-debug.h"
-#include "util-time.h"
 #include "util-cpu.h"
 #include "util-affinity.h"
 #include "util-runmodes.h"
@@ -65,6 +64,8 @@ int RunModeIpsIPFWAutoFp(void)
 
     LiveDeviceHasNoStats();
 
+    IPFWInitConfig();
+
     ret = RunModeSetIPSAutoFp(IPFWGetThread,
             "ReceiveIPFW",
             "VerdictIPFW",
@@ -82,6 +83,8 @@ int RunModeIpsIPFWWorker(void)
     TimeModeSetLive();
 
     LiveDeviceHasNoStats();
+
+    IPFWInitConfig();
 
     ret = RunModeSetIPSWorker(IPFWGetThread,
             "ReceiveIPFW",

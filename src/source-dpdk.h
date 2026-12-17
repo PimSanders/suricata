@@ -60,6 +60,7 @@ typedef struct DPDKIfaceConfig_ {
     DpdkCopyModeEnum copy_mode;
     const char *out_iface;
     uint16_t out_port_id;
+    bool tx_segmented_mbufs; // forward packets received in multiple mbufs in the copy modes
     /* DPDK flags */
     uint32_t flags;
     ChecksumValidationMode checksum_mode;
@@ -71,8 +72,9 @@ typedef struct DPDKIfaceConfig_ {
     uint16_t nb_rx_desc;
     uint16_t nb_tx_queues;
     uint16_t nb_tx_desc;
-    uint32_t mempool_size;
+    uint32_t queue_mempool_size;
     uint32_t mempool_cache_size;
+    bool mempool_cache_size_auto; // auto cache size based on mempool size
     DPDKDeviceResources *pkt_mempools;
     uint16_t linkup_timeout; // in seconds how long to wait for link to come up
     SC_ATOMIC_DECLARE(uint16_t, ref);

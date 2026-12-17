@@ -1,4 +1,4 @@
-/* Copyright (C) 2019-2022 Open Information Security Foundation
+/* Copyright (C) 2019-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -70,11 +70,11 @@ impl Transaction for RdpTransaction {
 }
 
 impl RdpTransaction {
-    fn new(id: u64, item: RdpTransactionItem) -> Self {
+    fn new(id: u64, item: RdpTransactionItem, direction: Direction) -> Self {
         Self {
             id,
             item,
-            tx_data: AppLayerTxData::new(),
+            tx_data: AppLayerTxData::for_direction(direction),
         }
     }
 }
@@ -141,29 +141,18 @@ impl RdpState {
     }
 
     fn free_tx(&mut self, tx_id: u64) {
-        let len = self.transactions.len();
-        let mut found = false;
-        let mut index = 0;
-        for ii in 0..len {
-            let tx = &self.transactions[ii];
-            if tx.id == tx_id {
-                found = true;
-                index = ii;
-                break;
-            }
-        }
-        if found {
+        if let Some(index) = self.transactions.iter().position(|tx| tx.id == tx_id + 1) {
             self.transactions.remove(index);
         }
     }
 
     fn get_tx(&self, tx_id: u64) -> Option<&RdpTransaction> {
-        self.transactions.iter().find(|&tx| tx.id == tx_id)
+        self.transactions.iter().find(|&tx| tx.id == tx_id + 1)
     }
 
-    fn new_tx(&mut self, item: RdpTransactionItem) -> RdpTransaction {
+    fn new_tx(&mut self, item: RdpTransactionItem, direction: Direction) -> RdpTransaction {
         self.next_id += 1;
-        let tx = RdpTransaction::new(self.next_id, item);
+        let tx = RdpTransaction::new(self.next_id, item, direction);
         return tx;
     }
 
@@ -209,8 +198,10 @@ impl RdpState {
                         match t123.child {
                             // X.224 connection request
                             T123TpktChild::X224ConnectionRequest(x224) => {
-                                let tx =
-                                    self.new_tx(RdpTransactionItem::X224ConnectionRequest(x224));
+                                let tx = self.new_tx(
+                                    RdpTransactionItem::X224ConnectionRequest(x224),
+                                    Direction::ToServer,
+                                );
                                 self.transactions.push_back(tx);
                                 if !flow.is_null() {
                                     sc_app_layer_parser_trigger_raw_stream_inspection(
@@ -225,8 +216,10 @@ impl RdpState {
                                 #[allow(clippy::single_match)]
                                 match x223.child {
                                     X223DataChild::McsConnectRequest(mcs) => {
-                                        let tx =
-                                            self.new_tx(RdpTransactionItem::McsConnectRequest(mcs));
+                                        let tx = self.new_tx(
+                                            RdpTransactionItem::McsConnectRequest(mcs),
+                                            Direction::ToServer,
+                                        );
                                         self.transactions.push_back(tx);
                                         if !flow.is_null() {
                                             sc_app_layer_parser_trigger_raw_stream_inspection(
@@ -302,8 +295,10 @@ impl RdpState {
                                             data: cert.data.to_vec(),
                                         });
                                     }
-                                    let tx =
-                                        self.new_tx(RdpTransactionItem::TlsCertificateChain(chain));
+                                    let tx = self.new_tx(
+                                        RdpTransactionItem::TlsCertificateChain(chain),
+                                        Direction::ToClient,
+                                    );
                                     self.transactions.push_back(tx);
                                     if !flow.is_null() {
                                         sc_app_layer_parser_trigger_raw_stream_inspection(
@@ -341,8 +336,10 @@ impl RdpState {
                         match t123.child {
                             // X.224 connection confirm
                             T123TpktChild::X224ConnectionConfirm(x224) => {
-                                let tx =
-                                    self.new_tx(RdpTransactionItem::X224ConnectionConfirm(x224));
+                                let tx = self.new_tx(
+                                    RdpTransactionItem::X224ConnectionConfirm(x224),
+                                    Direction::ToClient,
+                                );
                                 self.transactions.push_back(tx);
                                 if !flow.is_null() {
                                     sc_app_layer_parser_trigger_raw_stream_inspection(
@@ -357,8 +354,10 @@ impl RdpState {
                                 #[allow(clippy::single_match)]
                                 match x223.child {
                                     X223DataChild::McsConnectResponse(mcs) => {
-                                        let tx = self
-                                            .new_tx(RdpTransactionItem::McsConnectResponse(mcs));
+                                        let tx = self.new_tx(
+                                            RdpTransactionItem::McsConnectResponse(mcs),
+                                            Direction::ToClient,
+                                        );
                                         self.transactions.push_back(tx);
                                         if !flow.is_null() {
                                             sc_app_layer_parser_trigger_raw_stream_inspection(
@@ -609,7 +608,42 @@ mod tests {
     fn test_parse_ts_other() {
         let buf: &[u8] = &[0x03, 0x00, 0x00, 0x01, 0x00];
         let mut state = RdpState::new();
-        assert_eq!(AppLayerResult::err(), state.parse_ts(std::ptr::null_mut(), buf));
+        assert_eq!(
+            AppLayerResult::err(),
+            state.parse_ts(std::ptr::null_mut(), buf)
+        );
+    }
+
+    #[test]
+    fn test_parse_ts_overrun_then_rdp() {
+        // a tpkt whose inner CS_CORE length overruns the tpkt payload is
+        // complete as far as the stream is concerned: it must be skipped, not
+        // reported as incomplete, so the tpkt following it is still parsed
+        let buf: &[u8] = &[
+            0x03, 0x00, 0x00, 0x12, 0x02, 0xf0, 0x80, 0x7f, 0x65, 0x44, 0x75, 0x63, 0x61, 0x04,
+            0x01, 0xc0, 0xff, 0x00, 0x03, 0x00, 0x00, 0x25, 0x20, 0xe0, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x43, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x3a, 0x20, 0x6d, 0x73, 0x74, 0x73, 0x68,
+            0x61, 0x73, 0x68, 0x3d, 0x75, 0x73, 0x65, 0x72, 0x31, 0x32, 0x33, 0x0d, 0x0a,
+        ];
+        let mut state = RdpState::new();
+        assert_eq!(
+            AppLayerResult::ok(),
+            state.parse_ts(std::ptr::null_mut(), buf)
+        );
+        assert_eq!(1, state.transactions.len());
+        let item = RdpTransactionItem::X224ConnectionRequest(X224ConnectionRequest {
+            cdt: 0,
+            dst_ref: 0,
+            src_ref: 0,
+            class: 0,
+            options: 0,
+            cookie: Some(RdpCookie {
+                mstshash: String::from("user123"),
+            }),
+            negotiation_request: None,
+            data: Vec::new(),
+        });
+        assert_eq!(item, state.transactions[0].item);
     }
 
     #[test]
@@ -637,7 +671,10 @@ mod tests {
     fn test_parse_tc_other() {
         let buf: &[u8] = &[0x03, 0x00, 0x00, 0x01, 0x00];
         let mut state = RdpState::new();
-        assert_eq!(AppLayerResult::err(), state.parse_tc(std::ptr::null_mut(), buf));
+        assert_eq!(
+            AppLayerResult::err(),
+            state.parse_tc(std::ptr::null_mut(), buf)
+        );
     }
 
     #[test]
@@ -649,8 +686,8 @@ mod tests {
         let item1 = RdpTransactionItem::McsConnectRequest(McsConnectRequest {
             children: Vec::new(),
         });
-        let tx0 = state.new_tx(item0);
-        let tx1 = state.new_tx(item1);
+        let tx0 = state.new_tx(item0, Direction::ToServer);
+        let tx1 = state.new_tx(item1, Direction::ToServer);
         assert_eq!(2, state.next_id);
         state.transactions.push_back(tx0);
         state.transactions.push_back(tx1);
@@ -659,6 +696,32 @@ mod tests {
         assert_eq!(2, state.transactions[1].id);
         assert!(!state.tls_parsing);
         assert!(!state.bypass_parsing);
+    }
+
+    #[test]
+    fn test_tx_skip_inspect_direction() {
+        // a to-server tx should be marked to skip the to-client inspection it
+        // will never be observed in, and a to-client tx the reverse
+        let ts_item = RdpTransactionItem::McsConnectRequest(McsConnectRequest {
+            children: Vec::new(),
+        });
+        let ts_tx = RdpTransaction::new(1, ts_item, Direction::ToServer);
+        assert_eq!(
+            APP_LAYER_TX_SKIP_INSPECT_TC,
+            ts_tx.tx_data.0.flags & APP_LAYER_TX_SKIP_INSPECT_TC
+        );
+        assert_eq!(0, ts_tx.tx_data.0.flags & APP_LAYER_TX_SKIP_INSPECT_TS);
+
+        let tc_tx = RdpTransaction::new(
+            2,
+            RdpTransactionItem::McsConnectResponse(McsConnectResponse {}),
+            Direction::ToClient,
+        );
+        assert_eq!(
+            APP_LAYER_TX_SKIP_INSPECT_TS,
+            tc_tx.tx_data.0.flags & APP_LAYER_TX_SKIP_INSPECT_TS
+        );
+        assert_eq!(0, tc_tx.tx_data.0.flags & APP_LAYER_TX_SKIP_INSPECT_TC);
     }
 
     #[test]
@@ -673,13 +736,13 @@ mod tests {
         let item2 = RdpTransactionItem::McsConnectRequest(McsConnectRequest {
             children: Vec::new(),
         });
-        let tx0 = state.new_tx(item0);
-        let tx1 = state.new_tx(item1);
-        let tx2 = state.new_tx(item2);
+        let tx0 = state.new_tx(item0, Direction::ToServer);
+        let tx1 = state.new_tx(item1, Direction::ToServer);
+        let tx2 = state.new_tx(item2, Direction::ToServer);
         state.transactions.push_back(tx0);
         state.transactions.push_back(tx1);
         state.transactions.push_back(tx2);
-        assert_eq!(Some(&state.transactions[1]), state.get_tx(2));
+        assert_eq!(Some(&state.transactions[1]), state.get_tx(1));
     }
 
     #[test]
@@ -694,17 +757,17 @@ mod tests {
         let item2 = RdpTransactionItem::McsConnectRequest(McsConnectRequest {
             children: Vec::new(),
         });
-        let tx0 = state.new_tx(item0);
-        let tx1 = state.new_tx(item1);
-        let tx2 = state.new_tx(item2);
+        let tx0 = state.new_tx(item0, Direction::ToServer);
+        let tx1 = state.new_tx(item1, Direction::ToServer);
+        let tx2 = state.new_tx(item2, Direction::ToServer);
         state.transactions.push_back(tx0);
         state.transactions.push_back(tx1);
         state.transactions.push_back(tx2);
-        state.free_tx(1);
+        state.free_tx(0);
         assert_eq!(3, state.next_id);
         assert_eq!(2, state.transactions.len());
         assert_eq!(2, state.transactions[0].id);
         assert_eq!(3, state.transactions[1].id);
-        assert_eq!(None, state.get_tx(1));
+        assert_eq!(None, state.get_tx(0));
     }
 }

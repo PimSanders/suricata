@@ -405,6 +405,10 @@ It can also contain information about Source and Target of the attack in the
 ``alert.source`` and ``alert.target`` field if target keyword is used in
 the signature.
 
+In firewall mode, the ``alert.engine`` field identifies which rule engine
+generated the alert: ``fw`` for firewall rules and ``td`` for threat detect
+rules. This field is omitted outside of firewall mode.
+
 This event will also have the ``pcap_cnt`` field, when running in pcap mode, to
 indicate which packet triggered the signature.
 
@@ -487,7 +491,7 @@ Example:
 
     "verdict": {
        "action": "drop",
-       "reject-target": "to_client",
+       "reject_target": "to_client",
        "reject": "[icmp-prohib]"
      }
 
@@ -995,6 +999,118 @@ Example of a DNS answer with "grouped" format::
       }
   }
 
+Event type: LLMNR
+-----------------
+
+LLMNR (Link-Local Multicast Name Resolution, RFC 4795) is a protocol
+that allows hosts on the same local link to perform name resolution.
+It uses DNS message format, but operates on multicast (224.0.0.252 for
+IPv4, ff02::1:3 for IPv6) over UDP and TCP port 5355.
+
+Suricata logs both requests and responses as separate events. For UDP,
+queries are sent to multicast and responses come back as unicast from
+the responder's IP, resulting in separate flows.
+
+Fields
+~~~~~~
+
+Outline of fields seen in LLMNR events:
+
+* "type": Indicating LLMNR message type, can be "request" or "response"
+* "id": On-wire LLMNR transaction identifier
+* "queries": A list of query objects, each containing "rrname" and "rrtype"
+* "answers": A list of answer objects, each containing "rrname", "rrtype" with "rdata"
+* "authorities": A list of authority objects
+* "additionals": A list of additional objects
+
+Examples
+~~~~~~~~
+
+Example of an LLMNR request for the A record of "hs2011"::
+
+  "llmnr": {
+      "type": "request",
+      "tx_id": 0,
+      "id": 49985,
+      "opcode": 0,
+      "queries": [
+        {
+          "rrname": "hs2011",
+          "rrtype": "a"
+        }
+      ]
+  }
+
+Example of an LLMNR response with an A record answer::
+
+  "llmnr": {
+      "type": "response",
+      "tx_id": 0,
+      "id": 49985,
+      "opcode": 0,
+      "queries": [
+        {
+          "rrname": "hs2011",
+          "rrtype": "a"
+        }
+      ],
+      "answers": [
+        {
+          "rrname": "HS2011",
+          "a": "192.168.10.101"
+        }
+      ]
+  }
+
+Example of an LLMNR NXDOMAIN response::
+
+  "llmnr": {
+      "type": "response",
+      "tx_id": 0,
+      "id": 12345,
+      "opcode": 0,
+      "rcode": "NXDOMAIN",
+      "queries": [
+        {
+          "rrname": "unknown-host",
+          "rrtype": "a"
+        }
+      ]
+  }
+
+Example of an LLMNR response with NS authority and additional records::
+
+  "llmnr": {
+      "type": "response",
+      "tx_id": 0,
+      "id": 54321,
+      "opcode": 0,
+      "queries": [
+        {
+          "rrname": "server.local",
+          "rrtype": "a"
+        }
+      ],
+      "answers": [
+        {
+          "rrname": "server.local",
+          "a": "192.168.1.100"
+        }
+      ],
+      "authorities": [
+        {
+          "rrname": "local",
+          "ns": "ns.local"
+        }
+      ],
+      "additionals": [
+        {
+          "rrname": "ns.local",
+          "a": "192.168.1.200"
+        }
+      ]
+  }
+
 Event type: FTP
 ---------------
 
@@ -1358,6 +1474,8 @@ DCERPC fields
 * "interfaces.version" (string): interface version
 * "interfaces.ack_result" (integer): ack result
 * "interfaces.ack_reason" (integer): ack reason
+* "interfaces.service" (string): service name for the UUID
+* "interfaces.procedure" (string): procedure name for the UUID and opnum
 
 
 DCERPC REQUEST/RESPONSE::
@@ -1402,18 +1520,21 @@ DCERPC BIND/BINDACK::
       "interfaces": [
         {
           "uuid": "12345778-1234-abcd-ef00-0123456789ac",
+          "service": "samr",
           "version": "1.0",
           "ack_result": 2,
           "ack_reason": 0
         },
         {
           "uuid": "12345778-1234-abcd-ef00-0123456789ac",
+          "service": "samr",
           "version": "1.0",
           "ack_result": 0,
           "ack_reason": 0
         },
         {
           "uuid": "12345778-1234-abcd-ef00-0123456789ac",
+          "service": "samr",
           "version": "1.0",
           "ack_result": 3,
           "ack_reason": 0
@@ -1723,6 +1844,12 @@ Fields
 * "software_version": The software version used by end user
 * "hassh.hash": MD5 of hassh algorithms of client or server
 * "hassh.string": hassh algorithms of client or server
+* "error": (per direction) unrecoverable parse failure: "invalid_banner" or
+  "invalid_record". Present only when the direction failed; a failed
+  direction is logged even when it parsed no banner, so the error field
+  may be the only content of the direction object.
+* "state": (per direction) the state the failure occurred in (banner,
+  kex or session). Present only alongside the error field.
 
 Hassh must be enabled in the Suricata config file (set 'app-layer.protocols.ssh.hassh' to 'yes').
 
@@ -2138,7 +2265,6 @@ Common fields from the MQTT fixed header:
 * "\*.retain": Boolean value of the MQTT 'retain' flag.
 * "\*.dup": Boolean value of the MQTT 'dup' (duplicate) flag.
 
-
 MQTT CONNECT fields
 ~~~~~~~~~~~~~~~~~~~
 
@@ -2189,7 +2315,7 @@ Example of MQTT CONNECT logging:
         "message_expiry_interval": 133,
         "payload_format_indicator": 144,
         "response_topic": "response_topic1",
-        "userprop": "uservalue",
+        "user_properties": [{"key": "userprop", "value": "uservalue"}],
         "will_delay_interval": 200
       }
     },
@@ -2198,8 +2324,7 @@ Example of MQTT CONNECT logging:
       "receive_maximum": 222,
       "session_expiry_interval": 555,
       "topic_alias_maximum": 666,
-      "userprop1": "userval1",
-      "userprop2": "userval2"
+      "user_properties": [{"key": "userprop1", "value": "userval1"}, {"key": "userprop2", "value": "userval2"}]
     }
   }
 
@@ -2251,7 +2376,7 @@ Example of MQTT PUBLISH logging:
       "payload_format_indicator": 88,
       "response_topic": "response_topic1",
       "topic_alias": 5,
-      "userprop": "userval"
+      "user_properties": [{"key": "userprop", "value":"userval"}]
     }
   }
 
@@ -2660,6 +2785,12 @@ pgsql flow. Some of the possible request messages are:
   in a CopyOut transaction
 * "copy_done": string. Similar to ``command_completed`` but sent after the
   backend finishes sending a batch of ``CopyData`` messages
+* "field_count": integer. The number of fields declared by a ``RowDescription``
+  message
+* "row_description_malformed": bool. True when the ``field_count`` declared by a
+  ``RowDescription`` message disagreed with the message body delimited by its
+  length field. The declared ``field_count`` is still logged, as seen on the
+  wire
 * "ssl_accepted": bool. With this event, the initial PGSQL SSL Handshake
   negotiation is complete in terms of tracking and logging. The session will be
   upgraded to use TLS encryption
@@ -3086,6 +3217,12 @@ The default DHCP logging level only logs enough information to map a
 MAC address to an IP address. Enable extended mode to log all DHCP
 message types in full detail.
 
+When a DHCP message carries the Option Overload entry (option 52,
+RFC 2132), the BOOTP ``sname`` and ``file`` header fields are used as
+extra option storage. Suricata parses any options found in those
+continuation areas alongside the standard options block, so values
+carried in either area show up in the same EVE fields below.
+
 Fields
 ~~~~~~
 
@@ -3250,4 +3387,33 @@ Example ::
     "age": 0,
     "min_ttl": 1,
     "max_ttl": 1
+  }
+
+Event type: IMAP
+----------------
+
+Fields
+~~~~~~
+
+* "requests": Array of IMAP request lines sent by the client. Each entry is
+  formatted as "tag command arguments". ``LOGIN`` arguments and SASL initial
+  responses on ``AUTHENTICATE`` commands are replaced with ``<redacted>``.
+  Client responses to SASL continuation requests are not logged. A line that
+  may be the data of a ``LOGIN`` or ``AUTHENTICATE`` literal, when the
+  continuation request of the server was not seen, is logged as
+  ``<redacted>``.
+* "responses": Array of IMAP response lines from the server.
+* "reply_truncated": Set to true when a response line of the transaction was
+  longer than 8192 octets and was logged truncated. Not logged otherwise.
+
+Example ::
+
+  "imap": {
+    "requests": [
+      "8 UID fetch 1 (UID RFC822.SIZE BODY.PEEK[])"
+    ],
+    "responses": [
+      "* 1 FETCH (UID 1 RFC822.SIZE 452 BODY[] {452})",
+      "8 OK UID FETCH completed"
+    ]
   }

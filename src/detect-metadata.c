@@ -32,7 +32,6 @@
 #include "detect-engine.h"
 #include "detect-metadata.h"
 #include "util-hash-string.h"
-#include "util-unittest.h"
 #include "rust.h"
 #include "util-validate.h"
 
@@ -121,6 +120,8 @@ static char *CraftPreformattedJSON(const DetectMetadata *head)
     if (cnt == 0)
         return NULL;
 
+    // a rule can not have that many metadata
+    DEBUG_VALIDATE_BUG_ON(cnt > DETECT_MAX_RULE_SIZE);
     const DetectMetadata *array[cnt];
     int i = 0;
     for (const DetectMetadata *m = head; m != NULL; m = m->next) {

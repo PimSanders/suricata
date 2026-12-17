@@ -70,15 +70,17 @@ Protocol
 
 The protocol value will limit what protocol(s) the signature will be applied to:
 
-* ip (ip stands for 'all' or 'any')
-* tcp (for tcp-traffic)
+* ip (ip stands for 'all IP packets' or 'any IP packet')
+* tcp (for TCP traffic)
 * udp
-* icmp (both icmpv4 and icmpv6)
+* icmp (both ICMPv4 and ICMPv6)
 * icmpv4
 * icmpv6
 * ipv4/ip4 - just IPv4
 * ipv6/ip6 - just IPv6
-* pkthdr (for inspecting packets w/o invalid headers)
+* pkthdr (for matching on packets with decoder events)
+* ether - Ethernet packets
+* arp - ARP packets specifically
 
 There are a couple of additional TCP related protocol options:
 
@@ -133,6 +135,20 @@ is enabled in the configuration file, suricata.yaml.
 If you have a signature with the protocol declared as 'http', Suricata makes
 sure the signature will only match if the TCP stream contains http traffic.
 
+Matching on non-IP packets
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Traditionally the rule language was only about matching on IP packets. For packets
+that caused decoder events in the layers before IP a special protocol `pkthdr` was
+added.
+
+.. container:: example-rule
+
+    alert :example-rule-emphasis:`pkthdr` any any -> any any (msg:"SURICATA IPv4 packet too small"; decode-event:ipv4.pkt_too_small; classtype:protocol-command-decode; sid:2200000; rev:2;)
+
+Up until Suricata 8 this protocol was an alias for `alert ip`, but in Suricata 9 it
+is only to be used in decoder event rules.
+
 Explicit rule hooks
 ~~~~~~~~~~~~~~~~~~~
 
@@ -145,6 +161,12 @@ Where each application protocol comes with a default set of hooks, as well as
 per protocol specific hooks.
 
 More details can be found in :ref:`rule-hooks`.
+
+.. note::
+
+   A ``<`` hook at the protocol's first state (progress 0) is accepted and is
+   equivalent to the plain hook form: there are no prior states to auto-accept
+   (``http1:<request_started`` equals ``http1:request_started``).
 
 .. note::
 
@@ -320,7 +342,6 @@ Transactional rules can use direction-ambiguous keywords, by specifying the dire
 
 Transactional rules have some limitations :
 
-* They cannot use direction-ambiguous keywords
 * They are only meant to work on transactions with first a request to the server,
   and then a response to the client, and not the other way around (not tested).
 * They cannot have ``fast_pattern`` or ``prefilter`` the direction to client
@@ -329,9 +350,7 @@ Transactional rules have some limitations :
 
 This rule cannot have the ``fast_pattern`` to client, as ``file.data`` is a streaming buffer and will refuse to load.
 
-.. container:: example-rule
-
-    alert http any any => any any (file.data: to_server; content: "123";  http.stat_code; content: "500"; fast_patten;)
+``alert http any any => any any (file.data: to_server; content: "123";  http.stat_code; content: "500"; fast_pattern; sid: 1;)``
 
 If not explicit, a transactional rule will choose a fast_pattern to server by default.
 
@@ -389,6 +408,8 @@ The following rules demonstrate ``noalert`` with a familiar pattern:
 
     :example-rule-action:`alert` :example-rule-header:`http any any -> $HOME_NET any` :example-rule-options:`(msg:"noalert example: set state"; flow:established,to_server; xbits:set,SC.EXAMPLE,track ip_dst, expire 10; noalert; http.method; content:"GET"; sid:1; )`
 
+.. container:: example-rule
+
     :example-rule-action:`alert` :example-rule-header:`http any any -> $HOME_NET any` :example-rule-options:`(msg:"noalert example: state use"; flow:established,to_server; xbits:isset,SC.EXAMPLE,track ip_dst; http.method; content:"POST"; sid: 2; )`
 
 In IPS mode, ``noalert`` is commonly used in when Suricata should `drop` network packets
@@ -397,7 +418,7 @@ showing how ``noalert`` could be used with IPS deployments to drop inbound SSH r
 
 .. container:: example-rule
 
-    :example-rule-action:`drop` :example-rule-header:`tcp any any -> any 22` :example-rule-options:`(msg:"Drop inbound SSH traffic"; noalert; sid: 3)`
+    :example-rule-action:`drop` :example-rule-header:`tcp any any -> any 22` :example-rule-options:`(msg:"Drop inbound SSH traffic"; noalert; sid: 3;)`
 
 .. _rules-modifiers:
 

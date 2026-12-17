@@ -46,6 +46,32 @@ static mut MAX_MSG_LEN: u32 = 1048576;
 
 static mut MQTT_MAX_TX: usize = 1024;
 
+static mut MQTT_MAX_MSGS: usize = 1024;
+
+pub(super) const MQTT_MAX_PROPERTIES: usize = 256;
+
+fn msg_has_too_many_properties(op: &MQTTOperation) -> bool {
+    match op {
+        MQTTOperation::CONNECT(c) => c.properties_truncated,
+        MQTTOperation::CONNACK(c) => c.properties_truncated,
+        MQTTOperation::PUBLISH(c) => c.properties_truncated,
+        MQTTOperation::PUBACK(c)
+        | MQTTOperation::PUBREC(c)
+        | MQTTOperation::PUBREL(c)
+        | MQTTOperation::PUBCOMP(c) => c.properties_truncated,
+        MQTTOperation::SUBSCRIBE(c) => c.properties_truncated,
+        MQTTOperation::SUBACK(c) => c.properties_truncated,
+        MQTTOperation::UNSUBSCRIBE(c) => c.properties_truncated,
+        MQTTOperation::UNSUBACK(c) => c.properties_truncated,
+        MQTTOperation::AUTH(c) => c.properties_truncated,
+        MQTTOperation::DISCONNECT(c) => c.properties_truncated,
+        MQTTOperation::UNASSIGNED
+        | MQTTOperation::PINGREQ
+        | MQTTOperation::PINGRESP
+        | MQTTOperation::TRUNCATED(_) => false,
+    }
+}
+
 pub(super) static mut ALPROTO_MQTT: AppProto = ALPROTO_UNKNOWN;
 
 #[derive(AppLayerFrameType)]
@@ -68,6 +94,8 @@ pub enum MQTTEvent {
     UnassignedMsgType,
     TooManyTransactions,
     MalformedTraffic,
+    TooManyMessages,
+    TooManyProperties,
 }
 
 #[derive(Debug)]
@@ -85,8 +113,15 @@ pub struct MQTTTransaction {
 impl MQTTTransaction {
     pub fn new(msg: MQTTMessage, direction: Direction) -> MQTTTransaction {
         let mut m = MQTTTransaction::new_empty(direction);
-        m.msg.push(msg);
+        m.push_msg(msg);
         return m;
+    }
+
+    fn push_msg(&mut self, msg: MQTTMessage) {
+        if msg_has_too_many_properties(&msg.op) {
+            self.tx_data.set_event(MQTTEvent::TooManyProperties as u8);
+        }
+        self.msg.push(msg);
     }
 
     pub fn new_empty(direction: Direction) -> MQTTTransaction {
@@ -152,18 +187,11 @@ impl MQTTState {
     }
 
     fn free_tx(&mut self, tx_id: u64) {
-        let len = self.transactions.len();
-        let mut found = false;
-        let mut index = 0;
-        for i in 0..len {
-            let tx = &self.transactions[i];
-            if tx.tx_id == tx_id + 1 {
-                found = true;
-                index = i;
-                break;
-            }
-        }
-        if found {
+        if let Some(index) = self
+            .transactions
+            .iter()
+            .position(|tx| tx.tx_id == tx_id + 1)
+        {
             self.tx_index_completed = 0;
             self.transactions.remove(index);
         }
@@ -305,7 +333,7 @@ impl MQTTState {
             }
             MQTTOperation::CONNACK(ref _connack) => {
                 if let Some(tx) = self.get_tx_by_pkt_id(MQTT_CONNECT_PKT_ID) {
-                    tx.msg.push(msg);
+                    tx.push_msg(msg);
                     tx.complete = true;
                     tx.pkt_id = None;
                     self.connected = true;
@@ -318,7 +346,11 @@ impl MQTTState {
             }
             MQTTOperation::PUBREC(ref v) | MQTTOperation::PUBREL(ref v) => {
                 if let Some(tx) = self.get_tx_by_pkt_id(v.message_id as u32) {
-                    tx.msg.push(msg);
+                    if tx.msg.len() >= unsafe { MQTT_MAX_MSGS } {
+                        tx.tx_data.set_event(MQTTEvent::TooManyMessages as u8);
+                    } else {
+                        tx.push_msg(msg);
+                    }
                 } else {
                     let mut tx = self.new_tx(msg, toclient);
                     MQTTState::set_event(&mut tx, MQTTEvent::MissingPublish);
@@ -331,7 +363,7 @@ impl MQTTState {
             }
             MQTTOperation::PUBACK(ref v) | MQTTOperation::PUBCOMP(ref v) => {
                 if let Some(tx) = self.get_tx_by_pkt_id(v.message_id as u32) {
-                    tx.msg.push(msg);
+                    tx.push_msg(msg);
                     tx.complete = true;
                     tx.pkt_id = None;
                 } else {
@@ -346,7 +378,7 @@ impl MQTTState {
             }
             MQTTOperation::SUBACK(ref suback) => {
                 if let Some(tx) = self.get_tx_by_pkt_id(suback.message_id as u32) {
-                    tx.msg.push(msg);
+                    tx.push_msg(msg);
                     tx.complete = true;
                     tx.pkt_id = None;
                 } else {
@@ -361,7 +393,7 @@ impl MQTTState {
             }
             MQTTOperation::UNSUBACK(ref unsuback) => {
                 if let Some(tx) = self.get_tx_by_pkt_id(unsuback.message_id as u32) {
-                    tx.msg.push(msg);
+                    tx.push_msg(msg);
                     tx.complete = true;
                     tx.pkt_id = None;
                 } else {
@@ -799,6 +831,13 @@ pub unsafe extern "C" fn SCMqttRegisterParser() {
                 MQTT_MAX_TX = v;
             } else {
                 SCLogError!("Invalid value for mqtt.max-tx");
+            }
+        }
+        if let Some(val) = conf_get("app-layer.protocols.mqtt.max-messages") {
+            if let Ok(v) = val.parse::<usize>() {
+                MQTT_MAX_MSGS = v;
+            } else {
+                SCLogWarning!("Invalid value for mqtt.max-messages");
             }
         }
         if let Some(val) = conf_get("app-layer.protocols.mqtt.max-msg-length") {

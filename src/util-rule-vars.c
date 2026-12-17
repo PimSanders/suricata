@@ -36,7 +36,6 @@
 #include "util-rule-vars.h"
 #include "util-enum.h"
 #include "util-debug.h"
-#include "util-unittest.h"
 
 /** An enum-string map, that maps the different vars type in the yaml conf
  *  type with the mapping path in the yaml conf file */
@@ -97,7 +96,7 @@ const char *SCRuleVarsGetConfVar(const DetectEngineCtx *de_ctx,
         }
     }
 
-    if (SCConfGet(conf_var_full_name, &conf_var_full_name_value) != 1) {
+    if (SCConfGetNonNull(conf_var_full_name, &conf_var_full_name_value) != 1) {
         SCLogError("Variable \"%s\" is not defined in "
                    "configuration file",
                 conf_var_name);

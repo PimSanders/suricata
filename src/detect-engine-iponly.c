@@ -51,7 +51,6 @@
 
 #include "flow-util.h"
 #include "util-debug.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 #include "util-print.h"
 #include "util-byte.h"
@@ -295,6 +294,7 @@ static int IPOnlyCIDRItemParseSingle(IPOnlyCIDRItem **pdd, const char *str)
                     goto error;
 
                 dd->netmask = (uint8_t)cidr;
+                netmask = CIDRGet(cidr);
             }
 
             r = inet_pton(AF_INET, ip, &in);
@@ -1044,18 +1044,20 @@ void IPOnlyMatchPacket(ThreadVars *tv, const DetectEngineCtx *de_ctx,
         for (uint8_t i = 0; i < 8; i++, bitarray = bitarray >> 1) {
             if (bitarray & 0x01) {
                 const Signature *s = de_ctx->sig_array[io_ctx->sig_mapping[u * 8 + i]];
+                if (s->proto) {
+                    if ((s->proto->flags & DETECT_PROTO_IPV4) && !PacketIsIPv4(p)) {
+                        SCLogDebug("ip version didn't match");
+                        continue;
+                    }
+                    if ((s->proto->flags & DETECT_PROTO_IPV6) && !PacketIsIPv6(p)) {
+                        SCLogDebug("ip version didn't match");
+                        continue;
+                    }
 
-                if ((s->proto.flags & DETECT_PROTO_IPV4) && !PacketIsIPv4(p)) {
-                    SCLogDebug("ip version didn't match");
-                    continue;
-                }
-                if ((s->proto.flags & DETECT_PROTO_IPV6) && !PacketIsIPv6(p)) {
-                    SCLogDebug("ip version didn't match");
-                    continue;
-                }
-                if (DetectProtoContainsProto(&s->proto, PacketGetIPProto(p)) == 0) {
-                    SCLogDebug("proto didn't match");
-                    continue;
+                    if (DetectProtoContainsProto(s->proto, PacketGetIPProto(p)) == 0) {
+                        SCLogDebug("proto didn't match");
+                        continue;
+                    }
                 }
 
                 /* check the source & dst port in the sig */
@@ -1111,7 +1113,7 @@ void IPOnlyMatchPacket(ThreadVars *tv, const DetectEngineCtx *de_ctx,
                         }
                     }
                 }
-                AlertQueueAppend(det_ctx, s, p, 0, 0);
+                AlertQueueAppendPacket(det_ctx, s, p, 0);
             }
         }
     }

@@ -16,20 +16,21 @@
  */
 
 use super::http2::{
-    HTTP2Event, HTTP2Frame, HTTP2FrameTypeData, HTTP2State, HTTP2Transaction, HTTP2TransactionState,
+    HTTP2Event, HTTP2Frame, HTTP2FrameTypeData, HTTP2Progress, HTTP2RepeatedHeaders, HTTP2State,
+    HTTP2Transaction, HTTP2TxProgress,
 };
 use super::parser;
 use crate::detect::uint::{
     detect_match_uint, detect_parse_array_uint_enum, detect_uint_match_at_index,
     DetectUintArrayData, DetectUintData, DetectUintIndex, DetectUintMode,
 };
-use crate::detect::EnumString;
+use crate::detect::{DetectThreadBuf, EnumString};
 use crate::direction::Direction;
+use crate::jsonbuilder::JsonBuilder;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::ffi::CStr;
 use std::os::raw::c_void;
-use std::rc::Rc;
-use suricata_sys::sys::DetectEngineThreadCtx;
+use suricata_sys::sys::{DetectEngineThreadCtx, SCJsonBuilder};
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxHasFrametype(
@@ -42,11 +43,12 @@ pub unsafe extern "C" fn SCHttp2TxHasFrametype(
     } else {
         &tx.frames_tc
     };
+    let eof = tx.progress.is_complete_for_direction(direction);
     return detect_uint_match_at_index::<HTTP2Frame, u8>(
         frames,
         ctx,
         |f| Some(f.header.ftype),
-        tx.state >= HTTP2TransactionState::HTTP2StateClosed,
+        eof,
     );
 }
 
@@ -84,12 +86,8 @@ pub unsafe extern "C" fn SCHttp2TxHasErrorCode(
     } else {
         &tx.frames_tc
     };
-    return detect_uint_match_at_index::<HTTP2Frame, u32>(
-        frames,
-        ctx,
-        http2_tx_get_errorcode,
-        tx.state >= HTTP2TransactionState::HTTP2StateClosed,
-    );
+    let eof = tx.progress.is_complete_for_direction(direction);
+    return detect_uint_match_at_index::<HTTP2Frame, u32>(frames, ctx, http2_tx_get_errorcode, eof);
 }
 
 #[no_mangle]
@@ -142,7 +140,7 @@ fn http2_match_priority(
     } else {
         &tx.frames_tc
     };
-    let eof = tx.state >= HTTP2TransactionState::HTTP2StateClosed;
+    let eof = tx.progress.is_complete_for_direction(direction.into());
     return detect_uint_match_at_index::<HTTP2Frame, u8>(frames, ctx, get_http2_priority, eof);
 }
 
@@ -170,7 +168,8 @@ fn http2_match_window(
     } else {
         &tx.frames_tc
     };
-    let eof = tx.state >= HTTP2TransactionState::HTTP2StateClosed;
+    // WINDOW_UPDATE frames may be sent in half-closed state
+    let eof = tx.progress.is_complete_for_direction(direction.into());
     return detect_uint_match_at_index::<HTTP2Frame, u32>(frames, ctx, get_http2_window, eof);
 }
 
@@ -227,16 +226,16 @@ fn http2_detect_settingsctx_match(
     ctx: &parser::DetectHTTP2settingsSigCtx, tx: &HTTP2Transaction, direction: Direction,
 ) -> std::os::raw::c_int {
     if direction == Direction::ToServer {
-        for i in 0..tx.frames_ts.len() {
-            if let HTTP2FrameTypeData::SETTINGS(set) = &tx.frames_ts[i].data {
+        for frame in &tx.frames_ts {
+            if let HTTP2FrameTypeData::SETTINGS(set) = &frame.data {
                 if http2_detect_settings_match(set, ctx) != 0 {
                     return 1;
                 }
             }
         }
     } else {
-        for i in 0..tx.frames_tc.len() {
-            if let HTTP2FrameTypeData::SETTINGS(set) = &tx.frames_tc[i].data {
+        for frame in &tx.frames_tc {
+            if let HTTP2FrameTypeData::SETTINGS(set) = &frame.data {
                 if http2_detect_settings_match(set, ctx) != 0 {
                     return 1;
                 }
@@ -259,10 +258,10 @@ fn http2_detect_sizeupdate_match(
     blocks: &[parser::HTTP2FrameHeaderBlock], ctx: &DetectUintData<u64>,
 ) -> std::os::raw::c_int {
     for block in blocks.iter() {
-        if block.error == parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSizeUpdate
-            && detect_match_uint(ctx, block.sizeupdate)
-        {
-            return 1;
+        if let parser::HTTP2FrameHeaderBlock::SizeUpdate(size) = block {
+            if detect_match_uint(ctx, *size) {
+                return 1;
+            }
         }
     }
     return 0;
@@ -288,16 +287,16 @@ fn http2_detect_sizeupdatectx_match(
     ctx: &DetectUintData<u64>, tx: &HTTP2Transaction, direction: Direction,
 ) -> std::os::raw::c_int {
     if direction == Direction::ToServer {
-        for i in 0..tx.frames_ts.len() {
-            if let Some(blocks) = http2_header_blocks(&tx.frames_ts[i]) {
+        for frame in &tx.frames_ts {
+            if let Some(blocks) = http2_header_blocks(frame) {
                 if http2_detect_sizeupdate_match(blocks, ctx) != 0 {
                     return 1;
                 }
             }
         }
     } else {
-        for i in 0..tx.frames_tc.len() {
-            if let Some(blocks) = http2_header_blocks(&tx.frames_tc[i]) {
+        for frame in &tx.frames_tc {
+            if let Some(blocks) = http2_header_blocks(frame) {
                 if http2_detect_sizeupdate_match(blocks, ctx) != 0 {
                     return 1;
                 }
@@ -327,10 +326,10 @@ pub unsafe extern "C" fn SCHttp2TxGetHeaderName(
     let mut pos = 0_u32;
     match direction.into() {
         Direction::ToServer => {
-            for i in 0..tx.frames_ts.len() {
-                if let Some(blocks) = http2_header_blocks(&tx.frames_ts[i]) {
+            for frame in &tx.frames_ts {
+                if let Some(blocks) = http2_header_blocks(frame) {
                     if nb < pos + blocks.len() as u32 {
-                        let value = &blocks[(nb - pos) as usize].name;
+                        let value = blocks[(nb - pos) as usize].name();
                         *buffer = value.as_ptr(); //unsafe
                         *buffer_len = value.len() as u32;
                         return true;
@@ -341,10 +340,10 @@ pub unsafe extern "C" fn SCHttp2TxGetHeaderName(
             }
         }
         Direction::ToClient => {
-            for i in 0..tx.frames_tc.len() {
-                if let Some(blocks) = http2_header_blocks(&tx.frames_tc[i]) {
+            for frame in &tx.frames_tc {
+                if let Some(blocks) = http2_header_blocks(frame) {
                     if nb < pos + blocks.len() as u32 {
-                        let value = &blocks[(nb - pos) as usize].name;
+                        let value = blocks[(nb - pos) as usize].name();
                         *buffer = value.as_ptr(); //unsafe
                         *buffer_len = value.len() as u32;
                         return true;
@@ -359,7 +358,7 @@ pub unsafe extern "C" fn SCHttp2TxGetHeaderName(
 }
 
 fn http2_frames_get_header_firstvalue<'a>(
-    tx: &'a mut HTTP2Transaction, direction: Direction, name: &str,
+    tx: &'a HTTP2Transaction, direction: Direction, name: &str,
 ) -> Result<&'a [u8], ()> {
     let frames = if direction == Direction::ToServer {
         &tx.frames_ts
@@ -369,8 +368,8 @@ fn http2_frames_get_header_firstvalue<'a>(
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
-                if block.name.as_ref() == name.as_bytes() {
-                    return Ok(&block.value);
+                if block.name() == name.as_bytes() {
+                    return Ok(block.value());
                 }
             }
         }
@@ -378,13 +377,11 @@ fn http2_frames_get_header_firstvalue<'a>(
     return Err(());
 }
 
-// same as http2_frames_get_header_value but returns a new Vec
-// instead of using the transaction to store the result slice
-pub fn http2_frames_get_header_value_vec(
+// same as http2_frames_get_header but returns a new Vec
+// with just the first occurrence of the header
+pub fn http2_frames_get_header_first_value(
     tx: &HTTP2Transaction, direction: Direction, name: &str,
 ) -> Result<Vec<u8>, ()> {
-    let mut found = 0;
-    let mut vec = Vec::new();
     let frames = if direction == Direction::ToServer {
         &tx.frames_ts
     } else {
@@ -393,89 +390,81 @@ pub fn http2_frames_get_header_value_vec(
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
-                if block.name.as_ref() == name.as_bytes() {
-                    if found == 0 {
-                        vec.extend_from_slice(&block.value);
-                        found = 1;
-                    } else if found == 1 && Rc::strong_count(&block.name) <= 2 {
-                        vec.extend_from_slice(b", ");
-                        vec.extend_from_slice(&block.value);
-                        found = 2;
-                    } else if Rc::strong_count(&block.name) <= 2 {
-                        vec.extend_from_slice(b", ");
-                        vec.extend_from_slice(&block.value);
-                    }
+                if block.name() == name.as_bytes() {
+                    let mut vec = Vec::new();
+                    vec.extend_from_slice(block.value());
+                    return Ok(vec);
                 }
             }
         }
     }
-    if found == 0 {
-        return Err(());
-    } else {
-        return Ok(vec);
-    }
+    return Err(());
+}
+
+#[derive(Debug, PartialEq)]
+enum Http2Header<'a> {
+    Single(&'a [u8]),
+    Multiple(Vec<u8>),
 }
 
 fn http2_frames_get_header_value<'a>(
-    tx: &'a mut HTTP2Transaction, direction: Direction, name: &str,
-) -> Result<&'a [u8], ()> {
+    tx: &'a HTTP2Transaction, direction: Direction, name: &str,
+) -> Option<Http2Header<'a>> {
     let mut found = 0;
     let mut vec = Vec::new();
-    let mut single: Result<&[u8], ()> = Err(());
+    let mut single = None;
     let frames = if direction == Direction::ToServer {
         &tx.frames_ts
     } else {
         &tx.frames_tc
     };
+    let mut repeated = HTTP2RepeatedHeaders::default();
+
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
-                if block.name.as_ref() == name.as_bytes() {
+                if block.name() == name.as_bytes() {
+                    if repeated.add(block) {
+                        continue;
+                    }
                     if found == 0 {
-                        single = Ok(&block.value);
+                        single = Some(Http2Header::Single(block.value()));
                         found = 1;
-                    } else if found == 1 && Rc::strong_count(&block.name) <= 2 {
-                        if let Ok(s) = single {
+                    } else if found == 1 {
+                        if let Some(Http2Header::Single(s)) = single {
                             vec.extend_from_slice(s);
                         }
                         vec.extend_from_slice(b", ");
-                        vec.extend_from_slice(&block.value);
+                        vec.extend_from_slice(block.value());
                         found = 2;
-                    } else if Rc::strong_count(&block.name) <= 2 {
+                    } else {
                         vec.extend_from_slice(b", ");
-                        vec.extend_from_slice(&block.value);
+                        vec.extend_from_slice(block.value());
                     }
                 }
             }
         }
     }
     if found == 0 {
-        return Err(());
+        return None;
     } else if found == 1 {
         return single;
     } else {
-        tx.escaped.push(vec);
-        let idx = tx.escaped.len() - 1;
-        let value = &tx.escaped[idx];
-        return Ok(value);
+        return Some(Http2Header::Multiple(vec));
     }
 }
 
 // we mutate the tx to cache req_line
-fn http2_tx_get_req_line(tx: &mut HTTP2Transaction) {
-    if !tx.req_line.is_empty() {
-        return;
-    }
+fn http2_tx_get_req_line(tx: &HTTP2Transaction, tbuf: &mut DetectThreadBuf) {
     let empty = Vec::new();
-    let mut req_line = Vec::new();
     let method =
         if let Ok(value) = http2_frames_get_header_firstvalue(tx, Direction::ToServer, ":method") {
             value
         } else {
             &empty
         };
-    req_line.extend(method);
-    req_line.push(b' ');
+    tbuf.data.extend(method);
+    tbuf.data.push(b' ');
 
     let uri =
         if let Ok(value) = http2_frames_get_header_firstvalue(tx, Direction::ToServer, ":path") {
@@ -483,53 +472,50 @@ fn http2_tx_get_req_line(tx: &mut HTTP2Transaction) {
         } else {
             &empty
         };
-    req_line.extend(uri);
-    req_line.extend(b" HTTP/2\r\n");
-    tx.req_line.extend(req_line)
+    tbuf.data.extend(uri);
+    tbuf.data.extend(b" HTTP/2\r\n");
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetRequestLine(
-    tx: &mut HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32, tbuf: *mut c_void,
 ) -> u8 {
-    http2_tx_get_req_line(tx);
-    *buffer = tx.req_line.as_ptr(); //unsafe
-    *buffer_len = tx.req_line.len() as u32;
+    let tbuf = cast_pointer!(tbuf, DetectThreadBuf);
+    tbuf.data.clear();
+    http2_tx_get_req_line(tx, tbuf);
+    *buffer = tbuf.data.as_ptr(); //unsafe
+    *buffer_len = tbuf.data.len() as u32;
     return 1;
 }
 
-fn http2_tx_get_resp_line(tx: &mut HTTP2Transaction) {
-    if !tx.resp_line.is_empty() {
-        return;
-    }
+fn http2_tx_get_resp_line(tx: &HTTP2Transaction, tbuf: &mut DetectThreadBuf) {
     let empty = Vec::new();
-    let mut resp_line: Vec<u8> = Vec::new();
-
     let status =
         if let Ok(value) = http2_frames_get_header_firstvalue(tx, Direction::ToClient, ":status") {
             value
         } else {
             &empty
         };
-    resp_line.extend(b"HTTP/2 ");
-    resp_line.extend(status);
-    resp_line.extend(b"\r\n");
-    tx.resp_line.extend(resp_line)
+    tbuf.data.extend(b"HTTP/2 ");
+    tbuf.data.extend(status);
+    tbuf.data.extend(b"\r\n");
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetResponseLine(
-    tx: &mut HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32, tbuf: *mut c_void,
 ) -> u8 {
-    http2_tx_get_resp_line(tx);
-    *buffer = tx.resp_line.as_ptr(); //unsafe
-    *buffer_len = tx.resp_line.len() as u32;
+    let tbuf = cast_pointer!(tbuf, DetectThreadBuf);
+    tbuf.data.clear();
+    http2_tx_get_resp_line(tx, tbuf);
+    *buffer = tbuf.data.as_ptr(); //unsafe
+    *buffer_len = tbuf.data.len() as u32;
     return 1;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetUri(
-    tx: &mut HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> u8 {
     if let Ok(value) = http2_frames_get_header_firstvalue(tx, Direction::ToServer, ":path") {
         *buffer = value.as_ptr(); //unsafe
@@ -541,7 +527,7 @@ pub unsafe extern "C" fn SCHttp2TxGetUri(
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetMethod(
-    tx: &mut HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> u8 {
     if let Ok(value) = http2_frames_get_header_firstvalue(tx, Direction::ToServer, ":method") {
         *buffer = value.as_ptr(); //unsafe
@@ -553,92 +539,137 @@ pub unsafe extern "C" fn SCHttp2TxGetMethod(
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetHost(
-    tx: &mut HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32, tbuf: *mut c_void,
 ) -> u8 {
-    if let Ok(value) = http2_frames_get_header_value(tx, Direction::ToServer, ":authority") {
-        *buffer = value.as_ptr(); //unsafe
-        *buffer_len = value.len() as u32;
+    let tbuf = cast_pointer!(tbuf, DetectThreadBuf);
+    if let Some(value) = http2_get_host(tx) {
+        match value {
+            Http2Header::Single(v) => {
+                *buffer = v.as_ptr(); //unsafe
+                *buffer_len = v.len() as u32;
+            }
+            Http2Header::Multiple(v) => {
+                tbuf.data.clear();
+                tbuf.data.extend_from_slice(&v);
+                *buffer = tbuf.data.as_ptr(); //unsafe
+                *buffer_len = tbuf.data.len() as u32;
+            }
+        }
         return 1;
     }
     return 0;
 }
 
-fn http2_lower(value: &[u8]) -> Option<Vec<u8>> {
-    for i in 0..value.len() {
-        if value[i].is_ascii_uppercase() {
-            // we got at least one upper character, need to transform
-            let mut vec: Vec<u8> = Vec::with_capacity(value.len());
-            vec.extend_from_slice(value);
-            for e in &mut vec {
+// returns a tuple with the value and its size
+fn http2_normalize_host(ve: Http2Header) -> Http2Header {
+    let vs = match &ve {
+        Http2Header::Single(v) => v,
+        Http2Header::Multiple(v) => v.as_slice(),
+    };
+    let start = match vs.iter().position(|&x| x == b'@') {
+        Some(i) => i + 1,
+        None => 0,
+    };
+    let end = match &vs[start..]
+        .iter()
+        .rev()
+        .position(|&x| x == b':' || x == b']')
+    {
+        Some(j) => {
+            if vs[vs.len() - 1 - j] == b']' {
+                vs.len()
+            } else {
+                vs.len() - 1 - j
+            }
+        }
+        None => vs.len(),
+    };
+    return match ve {
+        Http2Header::Single(v) => {
+            let mut need_transform = false;
+            for c in v.iter().take(end).skip(start) {
+                if c.is_ascii_uppercase() {
+                    need_transform = true;
+                    break;
+                }
+            }
+            if need_transform {
+                let mut vec: Vec<u8> = Vec::with_capacity(end - start);
+                for c in v.iter().take(end).skip(start) {
+                    vec.push(c.to_ascii_lowercase());
+                }
+                Http2Header::Multiple(vec)
+            } else {
+                Http2Header::Single(&v[start..end])
+            }
+        }
+        Http2Header::Multiple(mut v) => {
+            if end < v.len() {
+                v.truncate(end);
+            }
+            if start > 0 {
+                v.drain(0..start);
+            }
+            for e in &mut v {
                 e.make_ascii_lowercase();
             }
-            return Some(vec);
+            Http2Header::Multiple(v)
         }
-    }
-    return None;
+    };
 }
 
-// returns a tuple with the value and its size
-fn http2_normalize_host(value: &[u8]) -> &[u8] {
-    match value.iter().position(|&x| x == b'@') {
-        Some(i) => {
-            let value = &value[i + 1..];
-            match value.iter().position(|&x| x == b':') {
-                Some(i) => {
-                    return &value[..i];
-                }
-                None => {
-                    return value;
-                }
-            }
-        }
-        None => match value.iter().position(|&x| x == b':') {
-            Some(i) => {
-                return &value[..i];
-            }
-            None => {
-                return value;
-            }
-        },
+fn http2_get_host(tx: &HTTP2Transaction) -> Option<Http2Header<'_>> {
+    // RFC 9113 states
+    // The recipient of an HTTP/2 request MUST NOT use the Host header field to determine the target URI if ":authority" is present.
+    let r = http2_frames_get_header_value(tx, Direction::ToServer, ":authority");
+    if r.is_none() {
+        http2_frames_get_header_value(tx, Direction::ToServer, "host")
+    } else {
+        r
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetHostNorm(
-    tx: &mut HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32, tbuf: *mut c_void,
 ) -> u8 {
-    if let Ok(value) = http2_frames_get_header_value(tx, Direction::ToServer, ":authority") {
-        let r = http2_normalize_host(value);
-        // r is a tuple with the value and its size
-        // this is useful when we only take a substring (before the port)
-        match http2_lower(r) {
-            Some(normval) => {
-                // In case we needed some normalization,
-                // the transaction needs to take ownership of this normalized host
-                tx.escaped.push(normval);
-                let idx = tx.escaped.len() - 1;
-                let resvalue = &tx.escaped[idx];
-                *buffer = resvalue.as_ptr(); //unsafe
-                *buffer_len = resvalue.len() as u32;
-                return 1;
+    let tbuf = cast_pointer!(tbuf, DetectThreadBuf);
+    if let Some(value) = http2_get_host(tx) {
+        match http2_normalize_host(value) {
+            Http2Header::Single(v) => {
+                *buffer = v.as_ptr(); //unsafe
+                *buffer_len = v.len() as u32;
             }
-            None => {
-                *buffer = r.as_ptr(); //unsafe
-                *buffer_len = r.len() as u32;
-                return 1;
+            Http2Header::Multiple(v) => {
+                tbuf.data.clear();
+                tbuf.data.extend_from_slice(&v);
+                *buffer = tbuf.data.as_ptr(); //unsafe
+                *buffer_len = tbuf.data.len() as u32;
             }
         }
+        return 1;
     }
     return 0;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetUserAgent(
-    tx: &mut HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32, tbuf: *mut c_void,
 ) -> u8 {
-    if let Ok(value) = http2_frames_get_header_value(tx, Direction::ToServer, "user-agent") {
-        *buffer = value.as_ptr(); //unsafe
-        *buffer_len = value.len() as u32;
+    let tbuf = cast_pointer!(tbuf, DetectThreadBuf);
+    if let Some(value) = http2_frames_get_header_value(tx, Direction::ToServer, "user-agent") {
+        match value {
+            Http2Header::Single(v) => {
+                *buffer = v.as_ptr(); //unsafe
+                *buffer_len = v.len() as u32;
+            }
+            Http2Header::Multiple(v) => {
+                tbuf.data.clear();
+                tbuf.data.extend_from_slice(&v);
+                *buffer = tbuf.data.as_ptr(); //unsafe
+                *buffer_len = tbuf.data.len() as u32;
+            }
+        }
         return 1;
     }
     return 0;
@@ -646,7 +677,7 @@ pub unsafe extern "C" fn SCHttp2TxGetUserAgent(
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetStatus(
-    tx: &mut HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, buffer: *mut *const u8, buffer_len: *mut u32,
 ) -> u8 {
     if let Ok(value) = http2_frames_get_header_firstvalue(tx, Direction::ToClient, ":status") {
         *buffer = value.as_ptr(); //unsafe
@@ -658,17 +689,40 @@ pub unsafe extern "C" fn SCHttp2TxGetStatus(
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetCookie(
-    tx: &mut HTTP2Transaction, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tbuf: *mut c_void,
 ) -> u8 {
+    let tbuf = cast_pointer!(tbuf, DetectThreadBuf);
     if direction == u8::from(Direction::ToServer) {
-        if let Ok(value) = http2_frames_get_header_value(tx, Direction::ToServer, "cookie") {
-            *buffer = value.as_ptr(); //unsafe
-            *buffer_len = value.len() as u32;
+        if let Some(value) = http2_frames_get_header_value(tx, Direction::ToServer, "cookie") {
+            match value {
+                Http2Header::Single(v) => {
+                    *buffer = v.as_ptr(); //unsafe
+                    *buffer_len = v.len() as u32;
+                }
+                Http2Header::Multiple(v) => {
+                    tbuf.data.clear();
+                    tbuf.data.extend_from_slice(&v);
+                    *buffer = tbuf.data.as_ptr(); //unsafe
+                    *buffer_len = tbuf.data.len() as u32;
+                }
+            }
             return 1;
         }
-    } else if let Ok(value) = http2_frames_get_header_value(tx, Direction::ToClient, "set-cookie") {
-        *buffer = value.as_ptr(); //unsafe
-        *buffer_len = value.len() as u32;
+    } else if let Some(value) = http2_frames_get_header_value(tx, Direction::ToClient, "set-cookie")
+    {
+        match value {
+            Http2Header::Single(v) => {
+                *buffer = v.as_ptr(); //unsafe
+                *buffer_len = v.len() as u32;
+            }
+            Http2Header::Multiple(v) => {
+                tbuf.data.clear();
+                tbuf.data.extend_from_slice(&v);
+                *buffer = tbuf.data.as_ptr(); //unsafe
+                *buffer_len = tbuf.data.len() as u32;
+            }
+        }
         return 1;
     }
     return 0;
@@ -676,56 +730,72 @@ pub unsafe extern "C" fn SCHttp2TxGetCookie(
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetHeaderValue(
-    tx: &mut HTTP2Transaction, direction: u8, strname: *const std::os::raw::c_char,
-    buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, direction: u8, strname: *const std::os::raw::c_char,
+    buffer: *mut *const u8, buffer_len: *mut u32, tbuf: *mut c_void,
 ) -> u8 {
+    let tbuf = cast_pointer!(tbuf, DetectThreadBuf);
     let hname: &CStr = CStr::from_ptr(strname); //unsafe
     if let Ok(s) = hname.to_str() {
-        if let Ok(value) = http2_frames_get_header_value(tx, direction.into(), &s.to_lowercase()) {
-            *buffer = value.as_ptr(); //unsafe
-            *buffer_len = value.len() as u32;
+        if let Some(value) = http2_frames_get_header_value(tx, direction.into(), &s.to_lowercase())
+        {
+            match value {
+                Http2Header::Single(v) => {
+                    *buffer = v.as_ptr(); //unsafe
+                    *buffer_len = v.len() as u32;
+                }
+                Http2Header::Multiple(v) => {
+                    tbuf.data.clear();
+                    tbuf.data.extend_from_slice(&v);
+                    *buffer = tbuf.data.as_ptr(); //unsafe
+                    *buffer_len = tbuf.data.len() as u32;
+                }
+            }
             return 1;
         }
     }
     return 0;
 }
 
-fn http2_escape_header(blocks: &[parser::HTTP2FrameHeaderBlock], i: u32) -> Vec<u8> {
+fn http2_escape_header(blocks: &[parser::HTTP2FrameHeaderBlock], i: u32, vec: &mut Vec<u8>) {
     //minimum size + 2 for escapes
-    let normalsize = blocks[i as usize].value.len() + 2 + blocks[i as usize].name.len();
-    let mut vec = Vec::with_capacity(normalsize);
-    vec.extend_from_slice(&blocks[i as usize].name);
+    let normalsize = blocks[i as usize].value().len() + 2 + blocks[i as usize].name().len();
+    vec.clear();
+    vec.reserve(normalsize);
+    vec.extend_from_slice(blocks[i as usize].name());
     vec.extend_from_slice(b": ");
-    vec.extend_from_slice(&blocks[i as usize].value);
-    return vec;
+    vec.extend_from_slice(blocks[i as usize].value());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetHeaderNames(
-    tx: &mut HTTP2Transaction, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tbuf: *mut c_void,
 ) -> u8 {
-    let mut vec = vec![b'\r', b'\n'];
+    let tbuf = cast_pointer!(tbuf, DetectThreadBuf);
+    tbuf.data.clear();
+    tbuf.data.extend_from_slice(b"\r\n");
     let frames = if direction & Direction::ToServer as u8 != 0 {
         &tx.frames_ts
     } else {
         &tx.frames_tc
     };
+    let mut repeated = HTTP2RepeatedHeaders::default();
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
+                if repeated.add(block) {
+                    continue;
+                }
                 // we do not escape linefeeds in headers names
-                vec.extend_from_slice(&block.name);
-                vec.extend_from_slice(b"\r\n");
+                tbuf.data.extend_from_slice(block.name());
+                tbuf.data.extend_from_slice(b"\r\n");
             }
         }
     }
-    if vec.len() > 2 {
-        vec.extend_from_slice(b"\r\n");
-        tx.escaped.push(vec);
-        let idx = tx.escaped.len() - 1;
-        let value = &tx.escaped[idx];
-        *buffer = value.as_ptr(); //unsafe
-        *buffer_len = value.len() as u32;
+    if tbuf.data.len() > 2 {
+        tbuf.data.extend_from_slice(b"\r\n");
+        *buffer = tbuf.data.as_ptr(); //unsafe
+        *buffer_len = tbuf.data.len() as u32;
         return 1;
     }
     return 0;
@@ -766,33 +836,37 @@ fn http2_header_trimspaces(value: &[u8]) -> &[u8] {
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetHeaders(
-    tx: &mut HTTP2Transaction, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tbuf: *mut c_void,
 ) -> u8 {
-    let mut vec = Vec::new();
+    let tbuf = cast_pointer!(tbuf, DetectThreadBuf);
+    tbuf.data.clear();
     let frames = if direction & Direction::ToServer as u8 != 0 {
         &tx.frames_ts
     } else {
         &tx.frames_tc
     };
+    let mut repeated = HTTP2RepeatedHeaders::default();
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
-                if !http2_header_iscookie(direction.into(), &block.name) {
+                if !http2_header_iscookie(direction.into(), block.name()) {
+                    if repeated.add(block) {
+                        continue;
+                    }
                     // we do not escape linefeeds nor : in headers names
-                    vec.extend_from_slice(&block.name);
-                    vec.extend_from_slice(b": ");
-                    vec.extend_from_slice(http2_header_trimspaces(&block.value));
-                    vec.extend_from_slice(b"\r\n");
+                    tbuf.data.extend_from_slice(block.name());
+                    tbuf.data.extend_from_slice(b": ");
+                    tbuf.data
+                        .extend_from_slice(http2_header_trimspaces(block.value()));
+                    tbuf.data.extend_from_slice(b"\r\n");
                 }
             }
         }
     }
-    if !vec.is_empty() {
-        tx.escaped.push(vec);
-        let idx = tx.escaped.len() - 1;
-        let value = &tx.escaped[idx];
-        *buffer = value.as_ptr(); //unsafe
-        *buffer_len = value.len() as u32;
+    if !tbuf.data.is_empty() {
+        *buffer = tbuf.data.as_ptr(); //unsafe
+        *buffer_len = tbuf.data.len() as u32;
         return 1;
     }
     return 0;
@@ -800,52 +874,73 @@ pub unsafe extern "C" fn SCHttp2TxGetHeaders(
 
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetHeadersRaw(
-    tx: &mut HTTP2Transaction, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tx: &HTTP2Transaction, direction: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+    tbuf: *mut c_void,
 ) -> u8 {
-    let mut vec = Vec::new();
+    let tbuf = cast_pointer!(tbuf, DetectThreadBuf);
+    tbuf.data.clear();
     let frames = if direction & Direction::ToServer as u8 != 0 {
         &tx.frames_ts
     } else {
         &tx.frames_tc
     };
+    let mut repeated = HTTP2RepeatedHeaders::default();
     for frame in frames {
         if let Some(blocks) = http2_header_blocks(frame) {
             for block in blocks.iter() {
+                if repeated.add(block) {
+                    continue;
+                }
                 // we do not escape linefeeds nor : in headers names
-                vec.extend_from_slice(&block.name);
-                vec.extend_from_slice(b": ");
-                vec.extend_from_slice(&block.value);
-                vec.extend_from_slice(b"\r\n");
+                tbuf.data.extend_from_slice(block.name());
+                tbuf.data.extend_from_slice(b": ");
+                tbuf.data.extend_from_slice(block.value());
+                tbuf.data.extend_from_slice(b"\r\n");
             }
         }
     }
-    if !vec.is_empty() {
-        tx.escaped.push(vec);
-        let idx = tx.escaped.len() - 1;
-        let value = &tx.escaped[idx];
-        *buffer = value.as_ptr(); //unsafe
-        *buffer_len = value.len() as u32;
+    if !tbuf.data.is_empty() {
+        *buffer = tbuf.data.as_ptr(); //unsafe
+        *buffer_len = tbuf.data.len() as u32;
         return 1;
     }
     return 0;
 }
 
+#[derive(Default)]
+struct Http2ThreadMultiBuf {
+    data: Vec<Vec<u8>>,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn SCHttp2ThreadMultiBufDataInit(_cfg: *mut c_void) -> *mut c_void {
+    let boxed = Box::new(Http2ThreadMultiBuf::default());
+    return Box::into_raw(boxed) as *mut c_void;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn SCHttp2ThreadMultiBufDataFree(ctx: *mut c_void) {
+    std::mem::drop(Box::from_raw(ctx as *mut Http2ThreadMultiBuf));
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn SCHttp2TxGetHeader(
-    _de: *mut DetectEngineThreadCtx, tx: *const c_void, direction: u8, nb: u32,
-    buffer: *mut *const u8, buffer_len: *mut u32,
+    tbuf: *mut c_void, tx: *const c_void, direction: u8, nb: u32, buffer: *mut *const u8,
+    buffer_len: *mut u32,
 ) -> bool {
+    let tbuf = cast_pointer!(tbuf, Http2ThreadMultiBuf);
     let tx = cast_pointer!(tx, HTTP2Transaction);
     let mut pos = 0_u32;
     match direction.into() {
         Direction::ToServer => {
-            for i in 0..tx.frames_ts.len() {
-                if let Some(blocks) = http2_header_blocks(&tx.frames_ts[i]) {
+            for frame in &tx.frames_ts {
+                if let Some(blocks) = http2_header_blocks(frame) {
                     if nb < pos + blocks.len() as u32 {
-                        let ehdr = http2_escape_header(blocks, nb - pos);
-                        tx.escaped.push(ehdr);
-                        let idx = tx.escaped.len() - 1;
-                        let value = &tx.escaped[idx];
+                        if nb as usize == tbuf.data.len() {
+                            tbuf.data.push(Vec::new());
+                        }
+                        let value = &mut tbuf.data[nb as usize];
+                        http2_escape_header(blocks, nb - pos, value);
                         *buffer = value.as_ptr(); //unsafe
                         *buffer_len = value.len() as u32;
                         return true;
@@ -856,13 +951,14 @@ pub unsafe extern "C" fn SCHttp2TxGetHeader(
             }
         }
         Direction::ToClient => {
-            for i in 0..tx.frames_tc.len() {
-                if let Some(blocks) = http2_header_blocks(&tx.frames_tc[i]) {
+            for frame in &tx.frames_tc {
+                if let Some(blocks) = http2_header_blocks(frame) {
                     if nb < pos + blocks.len() as u32 {
-                        let ehdr = http2_escape_header(blocks, nb - pos);
-                        tx.escaped.push(ehdr);
-                        let idx = tx.escaped.len() - 1;
-                        let value = &tx.escaped[idx];
+                        if nb as usize == tbuf.data.len() {
+                            tbuf.data.push(Vec::new());
+                        }
+                        let value = &mut tbuf.data[nb as usize];
+                        http2_escape_header(blocks, nb - pos, value);
                         *buffer = value.as_ptr(); //unsafe
                         *buffer_len = value.len() as u32;
                         return true;
@@ -885,12 +981,10 @@ fn http2_tx_set_header(state: &mut HTTP2State, name: &[u8], input: &[u8]) {
         stream_id: 1,
     };
     let mut blocks = Vec::new();
-    let b = parser::HTTP2FrameHeaderBlock {
-        name: Rc::new(name.to_vec()),
-        value: Rc::new(input.to_vec()),
-        error: parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-        sizeupdate: 0,
-    };
+    let b = parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+        name: parser::HTTP2HeaderValue::Dynamic(name.to_vec()),
+        value: parser::HTTP2HeaderValue::Dynamic(input.to_vec()),
+    });
     blocks.push(b);
     let hs = parser::HTTP2FrameHeaders {
         padlength: None,
@@ -906,7 +1000,9 @@ fn http2_tx_set_header(state: &mut HTTP2State, name: &[u8], input: &[u8]) {
         data: txdata,
     });
     //we do not expect more data from client
-    tx.state = HTTP2TransactionState::HTTP2StateHalfClosedClient;
+    if let HTTP2Progress::STREAM(ref mut stream_tx) = tx.progress {
+        stream_tx.progress_ts = HTTP2TxProgress::HTTP2ProgClosed;
+    }
 }
 
 #[no_mangle]
@@ -992,20 +1088,30 @@ mod tests {
     #[test]
     fn test_http2_normalize_host() {
         let buf0 = "aBC.com:1234".as_bytes();
-        let r0 = http2_normalize_host(buf0);
-        assert_eq!(r0, "aBC.com".as_bytes().to_vec());
+        let r0 = http2_normalize_host(Http2Header::Single(buf0));
+        assert_eq!(r0, Http2Header::Multiple("abc.com".as_bytes().to_vec()));
         let buf1 = "oisf.net".as_bytes();
-        let r1 = http2_normalize_host(buf1);
-        assert_eq!(r1, "oisf.net".as_bytes().to_vec());
+        let r1 = http2_normalize_host(Http2Header::Single(buf1));
+        assert_eq!(r1, Http2Header::Single("oisf.net".as_bytes()));
         let buf2 = "localhost:3000".as_bytes();
-        let r2 = http2_normalize_host(buf2);
-        assert_eq!(r2, "localhost".as_bytes().to_vec());
+        let r2 = http2_normalize_host(Http2Header::Single(buf2));
+        assert_eq!(r2, Http2Header::Single("localhost".as_bytes()));
         let buf3 = "user:pass@localhost".as_bytes();
-        let r3 = http2_normalize_host(buf3);
-        assert_eq!(r3, "localhost".as_bytes().to_vec());
+        let r3 = http2_normalize_host(Http2Header::Single(buf3));
+        assert_eq!(r3, Http2Header::Single("localhost".as_bytes()));
         let buf4 = "user:pass@localhost:123".as_bytes();
-        let r4 = http2_normalize_host(buf4);
-        assert_eq!(r4, "localhost".as_bytes().to_vec());
+        let r4 = http2_normalize_host(Http2Header::Single(buf4));
+        assert_eq!(r4, Http2Header::Single("localhost".as_bytes()));
+
+        let buf5 = "[2001:db8::5]:443".as_bytes();
+        let r5 = http2_normalize_host(Http2Header::Single(buf5));
+        assert_eq!(r5, Http2Header::Single("[2001:db8::5]".as_bytes()));
+        let buf6 = "[2001:db8::5]".as_bytes();
+        let r6 = http2_normalize_host(Http2Header::Single(buf6));
+        assert_eq!(r6, Http2Header::Single("[2001:db8::5]".as_bytes()));
+        let buf7 = "user@[2001:db8::5]".as_bytes();
+        let r7 = http2_normalize_host(Http2Header::Single(buf7));
+        assert_eq!(r7, Http2Header::Single("[2001:db8::5]".as_bytes()));
     }
 
     #[test]
@@ -1032,19 +1138,15 @@ mod tests {
             stream_id: 1,
         };
         let mut blocks = Vec::new();
-        let b = parser::HTTP2FrameHeaderBlock {
-            name: "Host".as_bytes().to_vec().into(),
-            value: "abc.com".as_bytes().to_vec().into(),
-            error: parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-            sizeupdate: 0,
-        };
+        let b = parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+            name: parser::HTTP2HeaderValue::Dynamic(b"Host".to_vec()),
+            value: parser::HTTP2HeaderValue::Dynamic(b"abc.com".to_vec()),
+        });
         blocks.push(b);
-        let b2 = parser::HTTP2FrameHeaderBlock {
-            name: "Host".as_bytes().to_vec().into(),
-            value: "efg.net".as_bytes().to_vec().into(),
-            error: parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-            sizeupdate: 0,
-        };
+        let b2 = parser::HTTP2FrameHeaderBlock::Value(parser::HTTP2NameValue {
+            name: parser::HTTP2HeaderValue::Dynamic(b"Host".to_vec()),
+            value: parser::HTTP2HeaderValue::Dynamic(b"efg.net".to_vec()),
+        });
         blocks.push(b2);
         let hs = parser::HTTP2FrameHeaders {
             padlength: None,
@@ -1056,13 +1158,25 @@ mod tests {
             header: head,
             data: txdata,
         });
-        match http2_frames_get_header_value(&mut tx, Direction::ToServer, "Host") {
-            Ok(x) => {
+        match http2_frames_get_header_value(&tx, Direction::ToServer, "Host") {
+            Some(Http2Header::Multiple(x)) => {
                 assert_eq!(x, "abc.com, efg.net".as_bytes());
             }
-            Err(e) => {
-                panic!("Result should not have been an error: {:?}", e);
+            _ => {
+                panic!("Result should have been a multiple header value");
             }
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn SCDetectHTTP2frameTypeListValues(jsb: *mut SCJsonBuilder) {
+    let jsb = cast_pointer!(jsb, JsonBuilder);
+    let _ = parser::HTTP2FrameType::list_values(jsb);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn SCDetectHTTP2errorcodeListValues(jsb: *mut SCJsonBuilder) {
+    let jsb = cast_pointer!(jsb, JsonBuilder);
+    let _ = parser::HTTP2ErrorCode::list_values(jsb);
 }

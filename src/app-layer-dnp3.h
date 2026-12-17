@@ -112,6 +112,7 @@ enum {
     DNP3_DECODER_EVENT_UNKNOWN_OBJECT,
     DNP3_DECODER_EVENT_TOO_MANY_POINTS,
     DNP3_DECODER_EVENT_TOO_MANY_OBJECTS,
+    DNP3_DECODER_EVENT_TOO_LONG_REASS,
 };
 
 /**
@@ -220,7 +221,7 @@ typedef struct DNP3Transaction_ {
     struct DNP3State_ *dnp3;
 
     uint8_t *buffer; /**< Reassembled request buffer. */
-    uint32_t buffer_len;
+    uint16_t buffer_len;
     DNP3ObjectList objects;
     DNP3LinkHeader lh;
     DNP3TransportHeader th;
@@ -246,6 +247,9 @@ typedef struct DNP3State_ {
     uint16_t events;
     uint32_t unreplied;        /**< Number of unreplied requests. */
     uint8_t flooded;           /**< Flag indicating flood. */
+    bool request_gap;          /**< A TCP gap in the request direction:
+                                * resynchronize on the next start bytes. */
+    bool response_gap;         /**< The same for the response direction. */
 
     DNP3Buffer request_buffer;  /**< Request buffer for buffering
                                  * incomplete request PDUs received
@@ -253,7 +257,6 @@ typedef struct DNP3State_ {
     DNP3Buffer response_buffer; /**< Response buffer for buffering
                                  * incomplete response PDUs received
                                  * over TCP. */
-
 } DNP3State;
 
 void RegisterDNP3Parsers(void);

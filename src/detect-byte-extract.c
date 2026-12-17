@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2024 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -40,20 +40,16 @@
 
 #include "util-byte.h"
 #include "util-debug.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 
+#ifdef UNITTESTS
 /* the base to be used if string mode is specified.  These options would be
  * specified in DetectByteParseData->base */
 #define DETECT_BYTE_EXTRACT_BASE_HEX BaseHex
 #define DETECT_BYTE_EXTRACT_BASE_DEC BaseDec
 #define DETECT_BYTE_EXTRACT_BASE_OCT BaseOct
+#endif
 
-/* the max no of bytes that can be extracted in string mode - (string, hex)
- * (string, oct) or (string, dec) */
-#define STRING_MAX_BYTES_TO_EXTRACT_FOR_OCT 23
-#define STRING_MAX_BYTES_TO_EXTRACT_FOR_DEC 20
-#define STRING_MAX_BYTES_TO_EXTRACT_FOR_HEX 14
 /* the max no of bytes that can be extracted in non-string mode */
 #define NO_STRING_MAX_BYTES_TO_EXTRACT 8
 
@@ -126,10 +122,10 @@ int DetectByteExtractDoMatch(DetectEngineThreadCtx *det_ctx, const SigMatchData 
     uint64_t val = 0;
     int extbytes;
     if (data->flags & DETECT_BYTE_EXTRACT_FLAG_STRING) {
-        extbytes = ByteExtractStringUint64(&val, data->base,
-                                           data->nbytes, (const char *)ptr);
+        extbytes = ByteExtractStringUint64Bounded(
+                &val, data->base, data->nbytes, (size_t)len, (const char *)ptr);
         if (extbytes <= 0) {
-            /* ByteExtractStringUint64() set val to 0 if there is no numeric value in data string */
+            /* ByteExtractStringUint64Bounded() sets val to 0 if there is no numeric value */
             if (val == 0) {
                 SCLogDebug("No Numeric value");
                 return 0;
@@ -190,35 +186,16 @@ static inline SCDetectByteExtractData *DetectByteExtractParse(
         goto error;
     }
     if (bed->flags & DETECT_BYTE_EXTRACT_FLAG_STRING) {
-        if (bed->base == DETECT_BYTE_EXTRACT_BASE_OCT) {
-            /* if are dealing with octal nos, the max no that can fit in a 8
-             * byte value is 01777777777777777777777 */
-            if (bed->nbytes > STRING_MAX_BYTES_TO_EXTRACT_FOR_OCT) {
-                SCLogError("byte_extract can't process "
-                           "more than %d bytes in \"string\" extraction",
-                        STRING_MAX_BYTES_TO_EXTRACT_FOR_OCT);
-                goto error;
-            }
-        } else if (bed->base == DETECT_BYTE_EXTRACT_BASE_DEC) {
-            /* if are dealing with decimal nos, the max no that can fit in a 8
-             * byte value is 18446744073709551615 */
-            if (bed->nbytes > STRING_MAX_BYTES_TO_EXTRACT_FOR_DEC) {
-                SCLogError("byte_extract can't process "
-                           "more than %d bytes in \"string\" extraction",
-                        STRING_MAX_BYTES_TO_EXTRACT_FOR_DEC);
-                goto error;
-            }
-        } else if (bed->base == DETECT_BYTE_EXTRACT_BASE_HEX) {
-            /* if are dealing with hex nos, the max no that can fit in a 8
-             * byte value is 0xFFFFFFFFFFFFFFFF */
-            if (bed->nbytes > STRING_MAX_BYTES_TO_EXTRACT_FOR_HEX) {
-                SCLogError("byte_extract can't process "
-                           "more than %d bytes in \"string\" extraction",
-                        STRING_MAX_BYTES_TO_EXTRACT_FOR_HEX);
-                goto error;
-            }
-        } else {
-            ; // just a placeholder.  we won't reach here.
+        const int max_chars = ByteExtractStringMaxChars(bed->base);
+        if (max_chars < 0) {
+            SCLogError("byte_extract unsupported base %d", bed->base);
+            goto error;
+        }
+        if (bed->nbytes > max_chars) {
+            SCLogError("byte_extract can't process "
+                       "more than %d bytes in \"string\" extraction",
+                    max_chars);
+            goto error;
         }
     } else {
         if (bed->nbytes > NO_STRING_MAX_BYTES_TO_EXTRACT) {
@@ -1043,7 +1020,7 @@ static int DetectByteExtractTest33(void)
     int result = 0;
 
     SCDetectByteExtractData *bed = DetectByteExtractParse(NULL, "15, 2, one, string, hex");
-    if (bed != NULL)
+    if (bed == NULL)
         goto end;
 
     result = 1;
@@ -4084,6 +4061,46 @@ static int DetectByteExtractTestParseNoBase(void)
     return result;
 }
 
+static int DetectByteExtractTestStringMaxBytes(void)
+{
+    int result = 0;
+    SCDetectByteExtractData *bed = NULL;
+
+    /* The longest hexadecimal string that fits in a uint64_t */
+    bed = DetectByteExtractParse(NULL, "16, 0, one, string, hex");
+    if (bed == NULL)
+        goto end;
+    if (bed->nbytes != 16 || bed->base != DETECT_BYTE_EXTRACT_BASE_HEX)
+        goto end;
+    DetectByteExtractFree(NULL, bed);
+    bed = NULL;
+
+    /* The longest decimal string that fits in a uint64_t */
+    bed = DetectByteExtractParse(NULL, "20, 0, one, string, dec");
+    if (bed == NULL)
+        goto end;
+    if (bed->nbytes != 20 || bed->base != DETECT_BYTE_EXTRACT_BASE_DEC)
+        goto end;
+    DetectByteExtractFree(NULL, bed);
+    bed = NULL;
+
+    /* One hexadecimal digit over the maximum */
+    bed = DetectByteExtractParse(NULL, "17, 0, one, string, hex");
+    if (bed != NULL)
+        goto end;
+
+    /* One decimal digit over the maximum */
+    bed = DetectByteExtractParse(NULL, "21, 0, one, string, dec");
+    if (bed != NULL)
+        goto end;
+
+    result = 1;
+end:
+    if (bed != NULL)
+        DetectByteExtractFree(NULL, bed);
+    return result;
+}
+
 static void DetectByteExtractRegisterTests(void)
 {
     g_file_data_buffer_id = DetectBufferTypeGetByName("file_data");
@@ -4163,5 +4180,6 @@ static void DetectByteExtractRegisterTests(void)
 
     UtRegisterTest("DetectByteExtractTestParseNoBase",
                    DetectByteExtractTestParseNoBase);
+    UtRegisterTest("DetectByteExtractTestStringMaxBytes", DetectByteExtractTestStringMaxBytes);
 }
 #endif /* UNITTESTS */

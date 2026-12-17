@@ -43,7 +43,6 @@
 
 #include "util-byte.h"
 
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 
 #include "app-layer.h"
@@ -84,7 +83,7 @@ void DetectLuaRegister(void)
 {
     sigmatch_table[DETECT_LUA].name = "lua";
     sigmatch_table[DETECT_LUA].desc = "match via a lua script";
-    sigmatch_table[DETECT_LUA].url = "/rules/rule-lua-scripting.html";
+    sigmatch_table[DETECT_LUA].url = "/rules/lua-detection.html";
     sigmatch_table[DETECT_LUA].Match = DetectLuaMatch;
     sigmatch_table[DETECT_LUA].AppLayerTxMatch = DetectLuaAppTxMatch;
     sigmatch_table[DETECT_LUA].Setup = DetectLuaSetup;
@@ -95,13 +94,13 @@ void DetectLuaRegister(void)
 
     g_lua_ja3_list_id = DetectBufferTypeRegister("ja3.lua");
     DetectAppLayerInspectEngineRegister("ja3.lua", ALPROTO_TLS, SIG_FLAG_TOSERVER,
-            TLS_STATE_CLIENT_HELLO_DONE, DetectEngineInspectGenericList, NULL);
+            TLS_STATE_CLIENT_HELLO, DetectEngineInspectGenericList, NULL);
     DetectAppLayerInspectEngineRegister(
             "ja3.lua", ALPROTO_QUIC, SIG_FLAG_TOSERVER, 1, DetectEngineInspectGenericList, NULL);
 
     g_lua_ja3s_list_id = DetectBufferTypeRegister("ja3s.lua");
     DetectAppLayerInspectEngineRegister("ja3s.lua", ALPROTO_TLS, SIG_FLAG_TOCLIENT,
-            TLS_STATE_SERVER_HELLO_DONE, DetectEngineInspectGenericList, NULL);
+            TLS_STATE_SERVER_DATA, DetectEngineInspectGenericList, NULL);
     DetectAppLayerInspectEngineRegister(
             "ja3s.lua", ALPROTO_QUIC, SIG_FLAG_TOCLIENT, 1, DetectEngineInspectGenericList, NULL);
 
@@ -111,10 +110,8 @@ void DetectLuaRegister(void)
 /* Flags for DetectLuaThreadData. */
 #define FLAG_DATATYPE_PACKET                    BIT_U32(0)
 #define FLAG_DATATYPE_PAYLOAD                   BIT_U32(1)
-#define FLAG_DATATYPE_STREAM                    BIT_U32(2)
 #define FLAG_LIST_JA3                           BIT_U32(3)
 #define FLAG_LIST_JA3S                          BIT_U32(4)
-#define FLAG_DATATYPE_BUFFER                    BIT_U32(22)
 #define FLAG_ERROR_LOGGED                       BIT_U32(23)
 #define FLAG_BLOCKED_FUNCTION_LOGGED            BIT_U32(24)
 #define FLAG_INSTRUCTION_LIMIT_LOGGED           BIT_U32(25)
@@ -156,13 +153,6 @@ void LuaDumpStack(lua_State *state, const char *prefix)
         }
         printf("\n");
     }
-}
-
-static void LuaStateSetDetectLuaData(lua_State *state, DetectLuaData *data)
-{
-    lua_pushlightuserdata(state, (void *)&luaext_key_ld);
-    lua_pushlightuserdata(state, (void *)data);
-    lua_settable(state, LUA_REGISTRYINDEX);
 }
 
 /**
@@ -313,18 +303,18 @@ static int DetectLuaMatch (DetectEngineThreadCtx *det_ctx,
     else if (p->flowflags & FLOW_PKT_TOCLIENT)
         flags = STREAM_TOCLIENT;
 
-    /* disable bytes limit temporarily to allow the setup of buffer and other data the script will
-     * use. */
-    const uint64_t cfg_limit = SCLuaSbResetBytesLimit(tlua->luastate);
-
-    LuaStateSetThreadVars(tlua->luastate, det_ctx->tv);
-
-    LuaExtensionsMatchSetup(tlua->luastate, lua, det_ctx, p->flow, p, s, flags);
-
+    /* bail early if we're not going to run inspection, avoid running the
+     * reset/restore logic at all. */
     if ((tlua->flags & FLAG_DATATYPE_PAYLOAD) && p->payload_len == 0)
         SCReturnInt(0);
     if ((tlua->flags & FLAG_DATATYPE_PACKET) && GET_PKT_LEN(p) == 0)
         SCReturnInt(0);
+
+    /* disable bytes limit temporarily to allow the setup of buffer and other data the script will
+     * use. */
+    const uint64_t cfg_limit = SCLuaSbResetBytesLimit(tlua->luastate);
+
+    LuaExtensionsMatchSetup(tlua->luastate, lua, det_ctx, p->flow, p, s, flags);
 
     lua_getglobal(tlua->luastate, "match");
     lua_newtable(tlua->luastate); /* stack at -1 */
@@ -395,7 +385,7 @@ static int DetectLuaAppTxMatch (DetectEngineThreadCtx *det_ctx,
 static const char *ut_script = NULL;
 #endif
 
-static void *DetectLuaThreadInit(void *data)
+static void *DetectLuaThreadInit(void *data, bool allow_restricted_functions)
 {
     int status;
     DetectLuaData *lua = (DetectLuaData *)data;
@@ -415,7 +405,13 @@ static void *DetectLuaThreadInit(void *data)
         goto error;
     }
 
-    if (lua->allow_restricted_functions) {
+    /* the sandbox context owns this state's invocation counter */
+    SCLuaSbState *sb = SCLuaSbGetContext(t->luastate);
+    if (sb != NULL) {
+        LuaStateSetInvocationGen(t->luastate, &sb->invocation_gen);
+    }
+
+    if (allow_restricted_functions) {
         luaL_openlibs(t->luastate);
         SCLuaRequirefBuiltIns(t->luastate);
     } else {
@@ -434,7 +430,7 @@ static void *DetectLuaThreadInit(void *data)
         }
     } else {
 #endif
-        status = luaL_loadfile(t->luastate, lua->filename);
+        status = luaL_loadfilex(t->luastate, lua->filename, "t");
         if (status) {
             SCLogError("couldn't load file: %s", lua_tostring(t->luastate, -1));
             goto error;
@@ -443,6 +439,9 @@ static void *DetectLuaThreadInit(void *data)
     }
 #endif
 
+    /* setup calls get a fresh instruction budget so a low max-instructions
+     * bounds per-packet work, not rule load or engine start */
+    SCLuaSbResetInstructionCounter(t->luastate);
     /* prime the script (or something) */
     if (lua_pcall(t->luastate, 0, 0, 0) != 0) {
         SCLogError("couldn't prime file: %s", lua_tostring(t->luastate, -1));
@@ -452,6 +451,7 @@ static void *DetectLuaThreadInit(void *data)
     /* thread_init call */
     lua_getglobal(t->luastate, "thread_init");
     if (lua_isfunction(t->luastate, -1)) {
+        SCLuaSbResetInstructionCounter(t->luastate);
         if (lua_pcall(t->luastate, 0, 0, 0) != 0) {
             SCLogError("couldn't run script 'thread_init' function: %s",
                     lua_tostring(t->luastate, -1));
@@ -470,12 +470,38 @@ error:
     return NULL;
 }
 
+static void *DetectLuaThreadRestrictedInit(void *data)
+{
+    return DetectLuaThreadInit(data, false);
+}
+
+static void *DetectLuaThreadAllowInit(void *data)
+{
+    return DetectLuaThreadInit(data, true);
+}
+
 static void DetectLuaThreadFree(void *ctx)
 {
     if (ctx != NULL) {
         DetectLuaThreadData *t = (DetectLuaThreadData *)ctx;
-        if (t->luastate != NULL)
+        if (t->luastate != NULL) {
+            /* finalizers run while the state closes: the context slots and
+             * the invocation generation still name the last call's objects,
+             * which the engine may have freed by now (a tx can be evicted
+             * while its flow stays live, and the packet pool goes first)
+             * - clear them so a cursor or handle read from a finalizer
+             * fails closed (the cold path re-resolves and yields nil) */
+            LuaStateSetPacket(t->luastate, NULL);
+            LuaStateSetPacketAlert(t->luastate, NULL);
+            LuaStateSetTX(t->luastate, NULL, 0);
+            LuaStateSetFlow(t->luastate, NULL);
+            LuaStateSetFile(t->luastate, NULL);
+            LuaStateSetSignature(t->luastate, NULL);
+            LuaStateSetDetCtx(t->luastate, NULL);
+            LuaStateSetDetectLuaData(t->luastate, NULL);
+            LuaStateSetInvocationGen(t->luastate, NULL);
             SCLuaSbStateClose(t->luastate);
+        }
         SCFree(t);
     }
 }
@@ -516,14 +542,19 @@ error:
     return NULL;
 }
 
-static int DetectLuaSetupPrime(DetectEngineCtx *de_ctx, DetectLuaData *ld, const Signature *s)
+static int DetectLuaSetupPrime(DetectEngineCtx *de_ctx, DetectLuaData *ld, const Signature *s,
+        int allow_restricted_functions)
 {
     int status;
+
+    /* the signature passed to init(): bytevar.map() must accept exactly
+     * this pointer */
+    ld->signature = s;
 
     lua_State *luastate = SCLuaSbStateNew(ld->alloc_limit, ld->instruction_limit);
     if (luastate == NULL)
         return -1;
-    if (ld->allow_restricted_functions) {
+    if (allow_restricted_functions) {
         luaL_openlibs(luastate);
         SCLuaRequirefBuiltIns(luastate);
     } else {
@@ -541,7 +572,7 @@ static int DetectLuaSetupPrime(DetectEngineCtx *de_ctx, DetectLuaData *ld, const
         }
     } else {
 #endif
-        status = luaL_loadfile(luastate, ld->filename);
+        status = luaL_loadfilex(luastate, ld->filename, "t");
         if (status) {
             SCLogError("couldn't load file: %s", lua_tostring(luastate, -1));
             goto error;
@@ -550,6 +581,9 @@ static int DetectLuaSetupPrime(DetectEngineCtx *de_ctx, DetectLuaData *ld, const
     }
 #endif
 
+    /* setup calls get a fresh instruction budget so a low max-instructions
+     * bounds per-packet work, not rule load */
+    SCLuaSbResetInstructionCounter(luastate);
     /* prime the script (or something) */
     if (lua_pcall(luastate, 0, 0, 0) != 0) {
         SCLogError("couldn't prime file: %s", lua_tostring(luastate, -1));
@@ -566,10 +600,14 @@ static int DetectLuaSetupPrime(DetectEngineCtx *de_ctx, DetectLuaData *ld, const
      * access to the signature. */
     lua_pushlightuserdata(luastate, (void *)s);
 
+    ld->register_in_init = true;
+    SCLuaSbResetInstructionCounter(luastate);
     if (lua_pcall(luastate, 1, 1, 0) != 0) {
         SCLogError("couldn't run script 'init' function: %s", lua_tostring(luastate, -1));
+        ld->register_in_init = false;
         goto error;
     }
+    ld->register_in_init = false;
 
     /* process returns from script */
     if (lua_gettop(luastate) == 0) {
@@ -584,9 +622,14 @@ static int DetectLuaSetupPrime(DetectEngineCtx *de_ctx, DetectLuaData *ld, const
     lua_pushnil(luastate);
     const char *k;
     while (lua_next(luastate, -2)) {
-        k = lua_tostring(luastate, -2);
-        if (k == NULL)
+        /* only string keys name an option. lua_tostring() on a number
+         * key converts it in place and the next lua_next() then raises
+         * "invalid key to 'next'" outside any pcall (abort) */
+        if (lua_type(luastate, -2) != LUA_TSTRING) {
+            lua_pop(luastate, 1);
             continue;
+        }
+        k = lua_tostring(luastate, -2);
 
         /* handle flowvar and bytes separately as they have a table as value */
         if (strcmp(k, "flowvar") == 0) {
@@ -654,16 +697,12 @@ static int DetectLuaSetupPrime(DetectEngineCtx *de_ctx, DetectLuaData *ld, const
         } else if (strcmp(k, "payload") == 0) {
             ld->flags |= FLAG_DATATYPE_PAYLOAD;
         } else if (strcmp(k, "buffer") == 0) {
-            ld->flags |= FLAG_DATATYPE_BUFFER;
-
             ld->buffername = SCStrdup("buffer");
             if (ld->buffername == NULL) {
                 SCLogError("alloc error");
                 goto error;
             }
         } else if (strcmp(k, "stream") == 0) {
-            ld->flags |= FLAG_DATATYPE_STREAM;
-
             ld->buffername = SCStrdup("stream");
             if (ld->buffername == NULL) {
                 SCLogError("alloc error");
@@ -721,20 +760,31 @@ static int DetectLuaSetup (DetectEngineCtx *de_ctx, Signature *s, const char *st
     intmax_t lua_instruction_limit = DEFAULT_LUA_INSTRUCTION_LIMIT;
     (void)SCConfGetInt("security.lua.max-bytes", &lua_alloc_limit);
     (void)SCConfGetInt("security.lua.max-instructions", &lua_instruction_limit);
+    /* a negative value would wrap the cap below the baseline and fail
+     * every call silently; 0 means unlimited */
+    if (lua_alloc_limit < 0) {
+        SCLogError("security.lua.max-bytes must be non-negative (got %" PRIdMAX "), "
+                   "use 0 for no limit",
+                lua_alloc_limit);
+        goto error;
+    }
     lua->alloc_limit = lua_alloc_limit;
     lua->instruction_limit = lua_instruction_limit;
 
     int allow_restricted_functions = 0;
     (void)SCConfGetBool("security.lua.allow-restricted-functions", &allow_restricted_functions);
-    lua->allow_restricted_functions = allow_restricted_functions;
 
-    if (DetectLuaSetupPrime(de_ctx, lua, s) == -1) {
+    if (DetectLuaSetupPrime(de_ctx, lua, s, allow_restricted_functions) == -1) {
         goto error;
     }
 
-    lua->thread_ctx_id = DetectRegisterThreadCtxFuncs(de_ctx, "lua",
-            DetectLuaThreadInit, (void *)lua,
-            DetectLuaThreadFree, 0);
+    void *cb = DetectLuaThreadRestrictedInit;
+    if (allow_restricted_functions) {
+        cb = DetectLuaThreadAllowInit;
+    }
+
+    lua->thread_ctx_id =
+            DetectRegisterThreadCtxFuncs(de_ctx, "lua", cb, (void *)lua, DetectLuaThreadFree, 0);
     if (lua->thread_ctx_id == -1)
         goto error;
 

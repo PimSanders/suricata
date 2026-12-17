@@ -81,7 +81,7 @@ void DNP3FreeObjectPointList(int group, int variation, DNP3PointList *list)
  * \retval Returns 1 if there was enough space in the buffer to read from,
  *    otherwise 0 is returned.
  */
-static int DNP3ReadUint8(const uint8_t **buf, uint32_t *len, uint8_t *out)
+static int DNP3ReadUint8(const uint8_t **buf, uint16_t *len, uint8_t *out)
 {
     if (*len < (int)sizeof(*out)) {
         return 0;
@@ -105,7 +105,7 @@ static int DNP3ReadUint8(const uint8_t **buf, uint32_t *len, uint8_t *out)
  * \retval Returns 1 if there was enough space in the buffer to read from,
  *    otherwise 0 is returned.
  */
-static int DNP3ReadUint16(const uint8_t **buf, uint32_t *len, uint16_t *out)
+static int DNP3ReadUint16(const uint8_t **buf, uint16_t *len, uint16_t *out)
 {
     if (*len < (int)sizeof(*out)) {
         return 0;
@@ -129,7 +129,7 @@ static int DNP3ReadUint16(const uint8_t **buf, uint32_t *len, uint16_t *out)
  * \retval Returns 1 if there was enough space in the buffer to read from,
  *    otherwise 0 is returned.
  */
-static int DNP3ReadUint24(const uint8_t **buf, uint32_t *len, uint32_t *out)
+static int DNP3ReadUint24(const uint8_t **buf, uint16_t *len, uint32_t *out)
 {
     if (*len < (int)(sizeof(uint8_t) * 3)) {
         return 0;
@@ -161,7 +161,7 @@ static int DNP3ReadUint24(const uint8_t **buf, uint32_t *len, uint32_t *out)
  * \retval Returns 1 if there was enough space in the buffer to read from,
  *    otherwise 0 is returned.
  */
-static int DNP3ReadUint32(const uint8_t **buf, uint32_t *len, uint32_t *out)
+static int DNP3ReadUint32(const uint8_t **buf, uint16_t *len, uint32_t *out)
 {
     if (*len < (int)sizeof(*out)) {
         return 0;
@@ -185,7 +185,7 @@ static int DNP3ReadUint32(const uint8_t **buf, uint32_t *len, uint32_t *out)
  * \retval Returns 1 if there was enough space in the buffer to read from,
  *    otherwise 0 is returned.
  */
-static int DNP3ReadUint48(const uint8_t **buf, uint32_t *len, uint64_t *out)
+static int DNP3ReadUint48(const uint8_t **buf, uint16_t *len, uint64_t *out)
 {
     if (*len < (int)(sizeof(uint8_t) * 6)) {
         return 0;
@@ -220,7 +220,7 @@ static int DNP3ReadUint48(const uint8_t **buf, uint32_t *len, uint64_t *out)
  * \retval Returns 1 if there was enough space in the buffer to read from,
  *    otherwise 0 is returned.
  */
-static int DNP3ReadFloat32(const uint8_t **buf, uint32_t *len, float *out)
+static int DNP3ReadFloat32(const uint8_t **buf, uint16_t *len, float *out)
 {
     if (*len < 4) {
         return 0;
@@ -256,7 +256,7 @@ static int DNP3ReadFloat32(const uint8_t **buf, uint32_t *len, float *out)
  * \retval Returns 1 if there was enough space in the buffer to read from,
  *    otherwise 0 is returned.
  */
-static int DNP3ReadFloat64(const uint8_t **buf, uint32_t *len, double *out)
+static int DNP3ReadFloat64(const uint8_t **buf, uint16_t *len, double *out)
 {
     if (*len < 8) {
         return 0;
@@ -290,8 +290,7 @@ static int DNP3ReadFloat64(const uint8_t **buf, uint32_t *len, double *out)
 /**
  * \brief Get the prefix value and advance the buffer.
  */
-static int DNP3ReadPrefix(
-    const uint8_t **buf, uint32_t *len, uint8_t prefix_code, uint32_t *out)
+static int DNP3ReadPrefix(const uint8_t **buf, uint16_t *len, uint8_t prefix_code, uint32_t *out)
 {
     uint8_t prefix_len = 0;
 
@@ -389,12 +388,10 @@ static int DNP3AddPoint(DNP3PointList *list, void *object, uint32_t point_index,
  *     ./scripts/dnp3-gen/dnp3-gen.py
  */
 
-static int DNP3DecodeObjectG1V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG1V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG1V1 *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -402,7 +399,9 @@ static int DNP3DecodeObjectG1V1(const uint8_t **buf, uint32_t *len,
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed 8 to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -427,7 +426,6 @@ static int DNP3DecodeObjectG1V1(const uint8_t **buf, uint32_t *len,
             count--;
             point_index++;
         }
-
     }
 
     return 1;
@@ -438,9 +436,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG1V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG1V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG1V2 *object = NULL;
     uint32_t prefix = 0;
@@ -492,9 +489,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG2V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG2V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG2V1 *object = NULL;
     uint32_t prefix = 0;
@@ -535,9 +531,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG2V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG2V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG2V2 *object = NULL;
     uint32_t prefix = 0;
@@ -592,9 +587,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG2V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG2V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG2V3 *object = NULL;
     uint32_t prefix = 0;
@@ -649,12 +643,10 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG3V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG3V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG3V1 *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -662,7 +654,9 @@ static int DNP3DecodeObjectG3V1(const uint8_t **buf, uint32_t *len,
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed 4 to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -687,7 +681,6 @@ static int DNP3DecodeObjectG3V1(const uint8_t **buf, uint32_t *len,
             count--;
             point_index++;
         }
-
     }
 
     return 1;
@@ -698,9 +691,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG3V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG3V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG3V2 *object = NULL;
     uint32_t prefix = 0;
@@ -751,9 +743,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG4V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG4V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG4V1 *object = NULL;
     uint32_t prefix = 0;
@@ -804,9 +795,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG4V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG4V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG4V2 *object = NULL;
     uint32_t prefix = 0;
@@ -860,9 +850,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG4V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG4V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG4V3 *object = NULL;
     uint32_t prefix = 0;
@@ -916,12 +905,10 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG10V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG10V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG10V1 *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -929,7 +916,9 @@ static int DNP3DecodeObjectG10V1(const uint8_t **buf, uint32_t *len,
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed 8 to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -954,7 +943,6 @@ static int DNP3DecodeObjectG10V1(const uint8_t **buf, uint32_t *len,
             count--;
             point_index++;
         }
-
     }
 
     return 1;
@@ -965,9 +953,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG10V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG10V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG10V2 *object = NULL;
     uint32_t prefix = 0;
@@ -1019,9 +1006,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG11V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG11V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG11V1 *object = NULL;
     uint32_t prefix = 0;
@@ -1073,9 +1059,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG11V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG11V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG11V2 *object = NULL;
     uint32_t prefix = 0;
@@ -1130,9 +1115,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG12V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG12V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG12V1 *object = NULL;
     uint32_t prefix = 0;
@@ -1197,9 +1181,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG12V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG12V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG12V2 *object = NULL;
     uint32_t prefix = 0;
@@ -1264,12 +1247,10 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG12V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG12V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG12V3 *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -1277,7 +1258,9 @@ static int DNP3DecodeObjectG12V3(const uint8_t **buf, uint32_t *len,
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed 8 to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -1302,7 +1285,6 @@ static int DNP3DecodeObjectG12V3(const uint8_t **buf, uint32_t *len,
             count--;
             point_index++;
         }
-
     }
 
     return 1;
@@ -1313,9 +1295,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG13V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG13V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG13V1 *object = NULL;
     uint32_t prefix = 0;
@@ -1361,9 +1342,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG13V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG13V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG13V2 *object = NULL;
     uint32_t prefix = 0;
@@ -1412,9 +1392,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG20V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG20V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG20V1 *object = NULL;
     uint32_t prefix = 0;
@@ -1469,9 +1448,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG20V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG20V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG20V2 *object = NULL;
     uint32_t prefix = 0;
@@ -1526,9 +1504,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG20V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG20V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG20V3 *object = NULL;
     uint32_t prefix = 0;
@@ -1583,9 +1560,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG20V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG20V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG20V4 *object = NULL;
     uint32_t prefix = 0;
@@ -1640,9 +1616,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG20V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG20V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG20V5 *object = NULL;
     uint32_t prefix = 0;
@@ -1683,9 +1658,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG20V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG20V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG20V6 *object = NULL;
     uint32_t prefix = 0;
@@ -1726,9 +1700,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG20V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG20V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG20V7 *object = NULL;
     uint32_t prefix = 0;
@@ -1769,9 +1742,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG20V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG20V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG20V8 *object = NULL;
     uint32_t prefix = 0;
@@ -1812,9 +1784,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V1 *object = NULL;
     uint32_t prefix = 0;
@@ -1869,9 +1840,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V2 *object = NULL;
     uint32_t prefix = 0;
@@ -1926,9 +1896,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V3 *object = NULL;
     uint32_t prefix = 0;
@@ -1983,9 +1952,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V4 *object = NULL;
     uint32_t prefix = 0;
@@ -2040,9 +2008,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V5 *object = NULL;
     uint32_t prefix = 0;
@@ -2100,9 +2067,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V6 *object = NULL;
     uint32_t prefix = 0;
@@ -2160,9 +2126,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V7 *object = NULL;
     uint32_t prefix = 0;
@@ -2220,9 +2185,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V8 *object = NULL;
     uint32_t prefix = 0;
@@ -2280,9 +2244,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V9(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V9(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V9 *object = NULL;
     uint32_t prefix = 0;
@@ -2323,9 +2286,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V10(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V10(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V10 *object = NULL;
     uint32_t prefix = 0;
@@ -2366,9 +2328,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V11(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V11(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V11 *object = NULL;
     uint32_t prefix = 0;
@@ -2409,9 +2370,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG21V12(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG21V12(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG21V12 *object = NULL;
     uint32_t prefix = 0;
@@ -2452,9 +2412,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG22V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG22V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG22V1 *object = NULL;
     uint32_t prefix = 0;
@@ -2509,9 +2468,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG22V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG22V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG22V2 *object = NULL;
     uint32_t prefix = 0;
@@ -2566,9 +2524,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG22V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG22V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG22V3 *object = NULL;
     uint32_t prefix = 0;
@@ -2623,9 +2580,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG22V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG22V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG22V4 *object = NULL;
     uint32_t prefix = 0;
@@ -2680,9 +2636,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG22V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG22V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG22V5 *object = NULL;
     uint32_t prefix = 0;
@@ -2740,9 +2695,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG22V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG22V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG22V6 *object = NULL;
     uint32_t prefix = 0;
@@ -2800,9 +2754,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG22V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG22V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG22V7 *object = NULL;
     uint32_t prefix = 0;
@@ -2860,9 +2813,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG22V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG22V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG22V8 *object = NULL;
     uint32_t prefix = 0;
@@ -2920,9 +2872,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG23V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG23V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG23V1 *object = NULL;
     uint32_t prefix = 0;
@@ -2977,9 +2928,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG23V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG23V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG23V2 *object = NULL;
     uint32_t prefix = 0;
@@ -3034,9 +2984,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG23V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG23V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG23V3 *object = NULL;
     uint32_t prefix = 0;
@@ -3091,9 +3040,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG23V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG23V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG23V4 *object = NULL;
     uint32_t prefix = 0;
@@ -3148,9 +3096,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG23V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG23V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG23V5 *object = NULL;
     uint32_t prefix = 0;
@@ -3208,9 +3155,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG23V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG23V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG23V6 *object = NULL;
     uint32_t prefix = 0;
@@ -3268,9 +3214,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG23V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG23V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG23V7 *object = NULL;
     uint32_t prefix = 0;
@@ -3328,9 +3273,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG23V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG23V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG23V8 *object = NULL;
     uint32_t prefix = 0;
@@ -3388,9 +3332,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG30V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG30V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG30V1 *object = NULL;
     uint32_t prefix = 0;
@@ -3445,9 +3388,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG30V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG30V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG30V2 *object = NULL;
     uint32_t prefix = 0;
@@ -3502,9 +3444,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG30V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG30V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG30V3 *object = NULL;
     uint32_t prefix = 0;
@@ -3545,9 +3486,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG30V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG30V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG30V4 *object = NULL;
     uint32_t prefix = 0;
@@ -3588,9 +3528,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG30V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG30V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG30V5 *object = NULL;
     uint32_t prefix = 0;
@@ -3645,9 +3584,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG30V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG30V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG30V6 *object = NULL;
     uint32_t prefix = 0;
@@ -3702,9 +3640,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG31V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG31V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG31V1 *object = NULL;
     uint32_t prefix = 0;
@@ -3759,9 +3696,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG31V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG31V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG31V2 *object = NULL;
     uint32_t prefix = 0;
@@ -3816,9 +3752,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG31V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG31V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG31V3 *object = NULL;
     uint32_t prefix = 0;
@@ -3876,9 +3811,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG31V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG31V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG31V4 *object = NULL;
     uint32_t prefix = 0;
@@ -3936,9 +3870,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG31V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG31V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG31V5 *object = NULL;
     uint32_t prefix = 0;
@@ -3979,9 +3912,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG31V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG31V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG31V6 *object = NULL;
     uint32_t prefix = 0;
@@ -4022,9 +3954,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG31V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG31V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG31V7 *object = NULL;
     uint32_t prefix = 0;
@@ -4079,9 +4010,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG31V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG31V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG31V8 *object = NULL;
     uint32_t prefix = 0;
@@ -4136,9 +4066,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG32V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG32V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG32V1 *object = NULL;
     uint32_t prefix = 0;
@@ -4193,9 +4122,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG32V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG32V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG32V2 *object = NULL;
     uint32_t prefix = 0;
@@ -4250,9 +4178,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG32V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG32V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG32V3 *object = NULL;
     uint32_t prefix = 0;
@@ -4310,9 +4237,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG32V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG32V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG32V4 *object = NULL;
     uint32_t prefix = 0;
@@ -4370,9 +4296,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG32V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG32V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG32V5 *object = NULL;
     uint32_t prefix = 0;
@@ -4427,9 +4352,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG32V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG32V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG32V6 *object = NULL;
     uint32_t prefix = 0;
@@ -4484,9 +4408,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG32V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG32V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG32V7 *object = NULL;
     uint32_t prefix = 0;
@@ -4544,9 +4467,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG32V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG32V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG32V8 *object = NULL;
     uint32_t prefix = 0;
@@ -4604,9 +4526,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG33V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG33V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG33V1 *object = NULL;
     uint32_t prefix = 0;
@@ -4661,9 +4582,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG33V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG33V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG33V2 *object = NULL;
     uint32_t prefix = 0;
@@ -4718,9 +4638,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG33V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG33V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG33V3 *object = NULL;
     uint32_t prefix = 0;
@@ -4778,9 +4697,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG33V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG33V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG33V4 *object = NULL;
     uint32_t prefix = 0;
@@ -4838,9 +4756,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG33V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG33V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG33V5 *object = NULL;
     uint32_t prefix = 0;
@@ -4895,9 +4812,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG33V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG33V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG33V6 *object = NULL;
     uint32_t prefix = 0;
@@ -4952,9 +4868,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG33V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG33V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG33V7 *object = NULL;
     uint32_t prefix = 0;
@@ -5012,9 +4927,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG33V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG33V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG33V8 *object = NULL;
     uint32_t prefix = 0;
@@ -5072,9 +4986,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG34V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG34V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG34V1 *object = NULL;
     uint32_t prefix = 0;
@@ -5115,9 +5028,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG34V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG34V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG34V2 *object = NULL;
     uint32_t prefix = 0;
@@ -5158,9 +5070,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG34V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG34V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG34V3 *object = NULL;
     uint32_t prefix = 0;
@@ -5201,9 +5112,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG40V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG40V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG40V1 *object = NULL;
     uint32_t prefix = 0;
@@ -5258,9 +5168,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG40V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG40V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG40V2 *object = NULL;
     uint32_t prefix = 0;
@@ -5315,9 +5224,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG40V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG40V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG40V3 *object = NULL;
     uint32_t prefix = 0;
@@ -5372,9 +5280,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG40V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG40V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG40V4 *object = NULL;
     uint32_t prefix = 0;
@@ -5429,9 +5336,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG41V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG41V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG41V1 *object = NULL;
     uint32_t prefix = 0;
@@ -5475,9 +5381,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG41V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG41V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG41V2 *object = NULL;
     uint32_t prefix = 0;
@@ -5521,9 +5426,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG41V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG41V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG41V3 *object = NULL;
     uint32_t prefix = 0;
@@ -5567,9 +5471,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG41V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG41V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG41V4 *object = NULL;
     uint32_t prefix = 0;
@@ -5613,9 +5516,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG42V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG42V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG42V1 *object = NULL;
     uint32_t prefix = 0;
@@ -5670,9 +5572,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG42V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG42V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG42V2 *object = NULL;
     uint32_t prefix = 0;
@@ -5727,9 +5628,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG42V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG42V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG42V3 *object = NULL;
     uint32_t prefix = 0;
@@ -5787,9 +5687,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG42V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG42V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG42V4 *object = NULL;
     uint32_t prefix = 0;
@@ -5847,9 +5746,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG42V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG42V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG42V5 *object = NULL;
     uint32_t prefix = 0;
@@ -5904,9 +5802,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG42V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG42V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG42V6 *object = NULL;
     uint32_t prefix = 0;
@@ -5961,9 +5858,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG42V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG42V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG42V7 *object = NULL;
     uint32_t prefix = 0;
@@ -6021,9 +5917,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG42V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG42V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG42V8 *object = NULL;
     uint32_t prefix = 0;
@@ -6081,9 +5976,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG43V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG43V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG43V1 *object = NULL;
     uint32_t prefix = 0;
@@ -6132,9 +6026,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG43V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG43V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG43V2 *object = NULL;
     uint32_t prefix = 0;
@@ -6183,9 +6076,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG43V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG43V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG43V3 *object = NULL;
     uint32_t prefix = 0;
@@ -6237,9 +6129,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG43V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG43V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG43V4 *object = NULL;
     uint32_t prefix = 0;
@@ -6291,9 +6182,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG43V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG43V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG43V5 *object = NULL;
     uint32_t prefix = 0;
@@ -6342,9 +6232,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG43V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG43V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG43V6 *object = NULL;
     uint32_t prefix = 0;
@@ -6393,9 +6282,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG43V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG43V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG43V7 *object = NULL;
     uint32_t prefix = 0;
@@ -6447,9 +6335,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG43V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG43V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG43V8 *object = NULL;
     uint32_t prefix = 0;
@@ -6501,9 +6388,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG50V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG50V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG50V1 *object = NULL;
     uint32_t prefix = 0;
@@ -6544,9 +6430,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG50V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG50V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG50V2 *object = NULL;
     uint32_t prefix = 0;
@@ -6590,9 +6475,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG50V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG50V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG50V3 *object = NULL;
     uint32_t prefix = 0;
@@ -6633,9 +6517,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG50V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG50V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG50V4 *object = NULL;
     uint32_t prefix = 0;
@@ -6682,9 +6565,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG51V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG51V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG51V1 *object = NULL;
     uint32_t prefix = 0;
@@ -6725,9 +6607,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG51V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG51V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG51V2 *object = NULL;
     uint32_t prefix = 0;
@@ -6768,9 +6649,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG52V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG52V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG52V1 *object = NULL;
     uint32_t prefix = 0;
@@ -6811,9 +6691,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG52V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG52V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG52V2 *object = NULL;
     uint32_t prefix = 0;
@@ -6854,9 +6733,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG70V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG70V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG70V1 *object = NULL;
     uint32_t prefix = 0;
@@ -6915,29 +6793,35 @@ static int DNP3DecodeObjectG70V1(const uint8_t **buf, uint32_t *len,
         if (!DNP3ReadUint8(buf, len, &object->status_code)) {
             goto error;
         }
+        if (*len < object->filename_size) {
+            goto error;
+        }
+        object->filename = SCMalloc((size_t)object->filename_size + 1);
+        if (unlikely(object->filename == NULL)) {
+            goto error;
+        }
         if (object->filename_size > 0) {
-            if (*len < object->filename_size) {
-                /* Not enough data. */
-                goto error;
-            }
             memcpy(object->filename, *buf, object->filename_size);
-            *buf += object->filename_size;
-            *len -= object->filename_size;
         }
         object->filename[object->filename_size] = '\0';
+        *buf += object->filename_size;
+        *len -= object->filename_size;
         if (!DNP3ReadUint16(buf, len, &object->data_size)) {
             goto error;
         }
+        if (*len < object->data_size) {
+            goto error;
+        }
+        object->data = SCMalloc((size_t)object->data_size + 1);
+        if (unlikely(object->data == NULL)) {
+            goto error;
+        }
         if (object->data_size > 0) {
-            if (*len < object->data_size) {
-                /* Not enough data. */
-                goto error;
-            }
             memcpy(object->data, *buf, object->data_size);
-            *buf += object->data_size;
-            *len -= object->data_size;
         }
         object->data[object->data_size] = '\0';
+        *buf += object->data_size;
+        *len -= object->data_size;
 
         if (!DNP3AddPoint(points, object, point_index, prefix_code, prefix)) {
             goto error;
@@ -6950,15 +6834,20 @@ static int DNP3DecodeObjectG70V1(const uint8_t **buf, uint32_t *len,
     return 1;
 error:
     if (object != NULL) {
+        if (object->filename != NULL) {
+            SCFree(object->filename);
+        }
+        if (object->data != NULL) {
+            SCFree(object->data);
+        }
         SCFree(object);
     }
 
     return 0;
 }
 
-static int DNP3DecodeObjectG70V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG70V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG70V2 *object = NULL;
     uint32_t prefix = 0;
@@ -6993,26 +6882,32 @@ static int DNP3DecodeObjectG70V2(const uint8_t **buf, uint32_t *len,
         if (!DNP3ReadUint32(buf, len, &object->authentication_key)) {
             goto error;
         }
+        if (*len < object->username_size) {
+            goto error;
+        }
+        object->username = SCMalloc((size_t)object->username_size + 1);
+        if (unlikely(object->username == NULL)) {
+            goto error;
+        }
         if (object->username_size > 0) {
-            if (*len < object->username_size) {
-                /* Not enough data. */
-                goto error;
-            }
             memcpy(object->username, *buf, object->username_size);
-            *buf += object->username_size;
-            *len -= object->username_size;
         }
         object->username[object->username_size] = '\0';
+        *buf += object->username_size;
+        *len -= object->username_size;
+        if (*len < object->password_size) {
+            goto error;
+        }
+        object->password = SCMalloc((size_t)object->password_size + 1);
+        if (unlikely(object->password == NULL)) {
+            goto error;
+        }
         if (object->password_size > 0) {
-            if (*len < object->password_size) {
-                /* Not enough data. */
-                goto error;
-            }
             memcpy(object->password, *buf, object->password_size);
-            *buf += object->password_size;
-            *len -= object->password_size;
         }
         object->password[object->password_size] = '\0';
+        *buf += object->password_size;
+        *len -= object->password_size;
 
         if (!DNP3AddPoint(points, object, point_index, prefix_code, prefix)) {
             goto error;
@@ -7025,15 +6920,20 @@ static int DNP3DecodeObjectG70V2(const uint8_t **buf, uint32_t *len,
     return 1;
 error:
     if (object != NULL) {
+        if (object->username != NULL) {
+            SCFree(object->username);
+        }
+        if (object->password != NULL) {
+            SCFree(object->password);
+        }
         SCFree(object);
     }
 
     return 0;
 }
 
-static int DNP3DecodeObjectG70V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG70V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG70V3 *object = NULL;
     uint32_t prefix = 0;
@@ -7080,16 +6980,19 @@ static int DNP3DecodeObjectG70V3(const uint8_t **buf, uint32_t *len,
         if (!DNP3ReadUint16(buf, len, &object->request_id)) {
             goto error;
         }
+        if (*len < object->filename_size) {
+            goto error;
+        }
+        object->filename = SCMalloc((size_t)object->filename_size + 1);
+        if (unlikely(object->filename == NULL)) {
+            goto error;
+        }
         if (object->filename_size > 0) {
-            if (*len < object->filename_size) {
-                /* Not enough data. */
-                goto error;
-            }
             memcpy(object->filename, *buf, object->filename_size);
-            *buf += object->filename_size;
-            *len -= object->filename_size;
         }
         object->filename[object->filename_size] = '\0';
+        *buf += object->filename_size;
+        *len -= object->filename_size;
 
         if (!DNP3AddPoint(points, object, point_index, prefix_code, prefix)) {
             goto error;
@@ -7102,15 +7005,17 @@ static int DNP3DecodeObjectG70V3(const uint8_t **buf, uint32_t *len,
     return 1;
 error:
     if (object != NULL) {
+        if (object->filename != NULL) {
+            SCFree(object->filename);
+        }
         SCFree(object);
     }
 
     return 0;
 }
 
-static int DNP3DecodeObjectG70V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG70V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG70V4 *object = NULL;
     uint32_t prefix = 0;
@@ -7152,7 +7057,7 @@ static int DNP3DecodeObjectG70V4(const uint8_t **buf, uint32_t *len,
         if (!DNP3ReadUint8(buf, len, &object->status_code)) {
             goto error;
         }
-        if (prefix - (offset - *len) >= 255 || prefix < (offset - *len)) {
+        if (prefix - (offset - *len) >= 256 || prefix < (offset - *len)) {
             goto error;
         }
         object->optional_text_len = (uint8_t)(prefix - (offset - *len));
@@ -7184,9 +7089,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG70V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG70V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG70V5 *object = NULL;
     uint32_t prefix = 0;
@@ -7219,7 +7123,7 @@ static int DNP3DecodeObjectG70V5(const uint8_t **buf, uint32_t *len,
         if (!DNP3ReadUint32(buf, len, &object->block_number)) {
             goto error;
         }
-        if (prefix - (offset - *len) >= 255 || prefix < (offset - *len)) {
+        if (prefix - (offset - *len) >= 256 || prefix < (offset - *len)) {
             goto error;
         }
         object->file_data_len = (uint8_t)(prefix - (offset - *len));
@@ -7251,9 +7155,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG70V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG70V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG70V6 *object = NULL;
     uint32_t prefix = 0;
@@ -7289,7 +7192,7 @@ static int DNP3DecodeObjectG70V6(const uint8_t **buf, uint32_t *len,
         if (!DNP3ReadUint8(buf, len, &object->status_code)) {
             goto error;
         }
-        if (prefix - (offset - *len) >= 255 || prefix < (offset - *len)) {
+        if (prefix - (offset - *len) >= 256 || prefix < (offset - *len)) {
             goto error;
         }
         object->optional_text_len = (uint8_t)(prefix - (offset - *len));
@@ -7321,9 +7224,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG70V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG70V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG70V7 *object = NULL;
     uint32_t prefix = 0;
@@ -7364,16 +7266,19 @@ static int DNP3DecodeObjectG70V7(const uint8_t **buf, uint32_t *len,
         if (!DNP3ReadUint16(buf, len, &object->request_id)) {
             goto error;
         }
+        if (*len < object->filename_size) {
+            goto error;
+        }
+        object->filename = SCMalloc((size_t)object->filename_size + 1);
+        if (unlikely(object->filename == NULL)) {
+            goto error;
+        }
         if (object->filename_size > 0) {
-            if (*len < object->filename_size) {
-                /* Not enough data. */
-                goto error;
-            }
             memcpy(object->filename, *buf, object->filename_size);
-            *buf += object->filename_size;
-            *len -= object->filename_size;
         }
         object->filename[object->filename_size] = '\0';
+        *buf += object->filename_size;
+        *len -= object->filename_size;
 
         if (!DNP3AddPoint(points, object, point_index, prefix_code, prefix)) {
             goto error;
@@ -7386,15 +7291,17 @@ static int DNP3DecodeObjectG70V7(const uint8_t **buf, uint32_t *len,
     return 1;
 error:
     if (object != NULL) {
+        if (object->filename != NULL) {
+            SCFree(object->filename);
+        }
         SCFree(object);
     }
 
     return 0;
 }
 
-static int DNP3DecodeObjectG70V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG70V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG70V8 *object = NULL;
     uint32_t prefix = 0;
@@ -7421,20 +7328,23 @@ static int DNP3DecodeObjectG70V8(const uint8_t **buf, uint32_t *len,
 
         offset = *len;
 
-        if (prefix - (offset - *len) >= 65535 || prefix < (offset - *len)) {
+        if (prefix - (offset - *len) >= 65536 || prefix < (offset - *len)) {
             goto error;
         }
         object->file_specification_len = (uint16_t)(prefix - (offset - *len));
+        if (*len < object->file_specification_len) {
+            goto error;
+        }
+        object->file_specification = SCMalloc((size_t)object->file_specification_len + 1);
+        if (unlikely(object->file_specification == NULL)) {
+            goto error;
+        }
         if (object->file_specification_len > 0) {
-            if (*len < object->file_specification_len) {
-                /* Not enough data. */
-                goto error;
-            }
             memcpy(object->file_specification, *buf, object->file_specification_len);
-            *buf += object->file_specification_len;
-            *len -= object->file_specification_len;
         }
         object->file_specification[object->file_specification_len] = '\0';
+        *buf += object->file_specification_len;
+        *len -= object->file_specification_len;
 
         if (!DNP3AddPoint(points, object, point_index, prefix_code, prefix)) {
             goto error;
@@ -7447,18 +7357,19 @@ static int DNP3DecodeObjectG70V8(const uint8_t **buf, uint32_t *len,
     return 1;
 error:
     if (object != NULL) {
+        if (object->file_specification != NULL) {
+            SCFree(object->file_specification);
+        }
         SCFree(object);
     }
 
     return 0;
 }
 
-static int DNP3DecodeObjectG80V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG80V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG80V1 *object = NULL;
-    uint32_t bytes = (count / 8) + 1;
     uint32_t prefix = 0;
     uint32_t point_index = start;
 
@@ -7466,7 +7377,9 @@ static int DNP3DecodeObjectG80V1(const uint8_t **buf, uint32_t *len,
         goto error;
     }
 
-    for (uint32_t i = 0; i < bytes; i++) {
+    /* Points are packed 8 to an octet, read octets until all points
+     * have been decoded. */
+    while (count) {
 
         uint8_t octet;
 
@@ -7491,7 +7404,6 @@ static int DNP3DecodeObjectG80V1(const uint8_t **buf, uint32_t *len,
             count--;
             point_index++;
         }
-
     }
 
     return 1;
@@ -7502,9 +7414,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG81V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG81V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG81V1 *object = NULL;
     uint32_t prefix = 0;
@@ -7556,9 +7467,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG83V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG83V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG83V1 *object = NULL;
     uint32_t prefix = 0;
@@ -7625,9 +7535,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG86V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG86V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG86V2 *object = NULL;
     uint32_t prefix = 0;
@@ -7679,9 +7588,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG102V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG102V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG102V1 *object = NULL;
     uint32_t prefix = 0;
@@ -7722,9 +7630,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V1 *object = NULL;
     uint32_t prefix = 0;
@@ -7801,9 +7708,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V2 *object = NULL;
     uint32_t prefix = 0;
@@ -7874,9 +7780,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V3(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V3(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V3 *object = NULL;
     uint32_t prefix = 0;
@@ -7920,9 +7825,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V4(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V4(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V4 *object = NULL;
     uint32_t prefix = 0;
@@ -7963,9 +7867,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V5(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V5(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V5 *object = NULL;
     uint32_t prefix = 0;
@@ -8064,9 +7967,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V6(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V6(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V6 *object = NULL;
     uint32_t prefix = 0;
@@ -8137,9 +8039,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V7(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V7(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V7 *object = NULL;
     uint32_t prefix = 0;
@@ -8181,20 +8082,23 @@ static int DNP3DecodeObjectG120V7(const uint8_t **buf, uint32_t *len,
         if (!DNP3ReadUint48(buf, len, &object->time_of_error)) {
             goto error;
         }
-        if (prefix - (offset - *len) >= 65535 || prefix < (offset - *len)) {
+        if (prefix - (offset - *len) >= 65536 || prefix < (offset - *len)) {
             goto error;
         }
         object->error_text_len = (uint16_t)(prefix - (offset - *len));
+        if (*len < object->error_text_len) {
+            goto error;
+        }
+        object->error_text = SCMalloc((size_t)object->error_text_len + 1);
+        if (unlikely(object->error_text == NULL)) {
+            goto error;
+        }
         if (object->error_text_len > 0) {
-            if (*len < object->error_text_len) {
-                /* Not enough data. */
-                goto error;
-            }
             memcpy(object->error_text, *buf, object->error_text_len);
-            *buf += object->error_text_len;
-            *len -= object->error_text_len;
         }
         object->error_text[object->error_text_len] = '\0';
+        *buf += object->error_text_len;
+        *len -= object->error_text_len;
 
         if (!DNP3AddPoint(points, object, point_index, prefix_code, prefix)) {
             goto error;
@@ -8207,15 +8111,17 @@ static int DNP3DecodeObjectG120V7(const uint8_t **buf, uint32_t *len,
     return 1;
 error:
     if (object != NULL) {
+        if (object->error_text != NULL) {
+            SCFree(object->error_text);
+        }
         SCFree(object);
     }
 
     return 0;
 }
 
-static int DNP3DecodeObjectG120V8(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V8(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V8 *object = NULL;
     uint32_t prefix = 0;
@@ -8286,9 +8192,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V9(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V9(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V9 *object = NULL;
     uint32_t prefix = 0;
@@ -8349,9 +8254,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V10(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V10(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V10 *object = NULL;
     uint32_t prefix = 0;
@@ -8399,16 +8303,19 @@ static int DNP3DecodeObjectG120V10(const uint8_t **buf, uint32_t *len,
         if (!DNP3ReadUint16(buf, len, &object->certification_data_len)) {
             goto error;
         }
+        if (*len < object->username_len) {
+            goto error;
+        }
+        object->username = SCMalloc((size_t)object->username_len + 1);
+        if (unlikely(object->username == NULL)) {
+            goto error;
+        }
         if (object->username_len > 0) {
-            if (*len < object->username_len) {
-                /* Not enough data. */
-                goto error;
-            }
             memcpy(object->username, *buf, object->username_len);
-            *buf += object->username_len;
-            *len -= object->username_len;
         }
         object->username[object->username_len] = '\0';
+        *buf += object->username_len;
+        *len -= object->username_len;
         if (object->user_public_key_len > 0) {
             if (*len < object->user_public_key_len) {
                 /* Not enough data. */
@@ -8447,6 +8354,9 @@ static int DNP3DecodeObjectG120V10(const uint8_t **buf, uint32_t *len,
     return 1;
 error:
     if (object != NULL) {
+        if (object->username != NULL) {
+            SCFree(object->username);
+        }
         if (object->user_public_key != NULL) {
             SCFree(object->user_public_key);
         }
@@ -8459,9 +8369,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V11(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V11(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V11 *object = NULL;
     uint32_t prefix = 0;
@@ -8494,16 +8403,19 @@ static int DNP3DecodeObjectG120V11(const uint8_t **buf, uint32_t *len,
         if (!DNP3ReadUint16(buf, len, &object->master_challenge_data_len)) {
             goto error;
         }
+        if (*len < object->username_len) {
+            goto error;
+        }
+        object->username = SCMalloc((size_t)object->username_len + 1);
+        if (unlikely(object->username == NULL)) {
+            goto error;
+        }
         if (object->username_len > 0) {
-            if (*len < object->username_len) {
-                /* Not enough data. */
-                goto error;
-            }
             memcpy(object->username, *buf, object->username_len);
-            *buf += object->username_len;
-            *len -= object->username_len;
         }
         object->username[object->username_len] = '\0';
+        *buf += object->username_len;
+        *len -= object->username_len;
         if (object->master_challenge_data_len > 0) {
             if (*len < object->master_challenge_data_len) {
                 /* Not enough data. */
@@ -8529,6 +8441,9 @@ static int DNP3DecodeObjectG120V11(const uint8_t **buf, uint32_t *len,
     return 1;
 error:
     if (object != NULL) {
+        if (object->username != NULL) {
+            SCFree(object->username);
+        }
         if (object->master_challenge_data != NULL) {
             SCFree(object->master_challenge_data);
         }
@@ -8538,9 +8453,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V12(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V12(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V12 *object = NULL;
     uint32_t prefix = 0;
@@ -8607,9 +8521,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V13(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V13(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V13 *object = NULL;
     uint32_t prefix = 0;
@@ -8676,9 +8589,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V14(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V14(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V14 *object = NULL;
     uint32_t prefix = 0;
@@ -8743,9 +8655,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG120V15(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG120V15(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG120V15 *object = NULL;
     uint32_t prefix = 0;
@@ -8810,9 +8721,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG121V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG121V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG121V1 *object = NULL;
     uint32_t prefix = 0;
@@ -8870,9 +8780,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG122V1(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG122V1(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG122V1 *object = NULL;
     uint32_t prefix = 0;
@@ -8930,9 +8839,8 @@ error:
     return 0;
 }
 
-static int DNP3DecodeObjectG122V2(const uint8_t **buf, uint32_t *len,
-    uint8_t prefix_code, uint32_t start, uint32_t count,
-    DNP3PointList *points)
+static int DNP3DecodeObjectG122V2(const uint8_t **buf, uint16_t *len, uint8_t prefix_code,
+        uint32_t start, uint32_t count, DNP3PointList *points)
 {
     DNP3ObjectG122V2 *object = NULL;
     uint32_t prefix = 0;
@@ -8997,29 +8905,70 @@ error:
 void DNP3FreeObjectPoint(int group, int variation, void *point)
 {
     switch(DNP3_OBJECT_CODE(group, variation)) {
+        case DNP3_OBJECT_CODE(70, 1): {
+            DNP3ObjectG70V1 *object = (DNP3ObjectG70V1 *)point;
+            if (object->filename != NULL) {
+                SCFree(object->filename);
+            }
+            if (object->data != NULL) {
+                SCFree(object->data);
+            }
+            break;
+        }
+        case DNP3_OBJECT_CODE(70, 2): {
+            DNP3ObjectG70V2 *object = (DNP3ObjectG70V2 *)point;
+            if (object->username != NULL) {
+                SCFree(object->username);
+            }
+            if (object->password != NULL) {
+                SCFree(object->password);
+            }
+            break;
+        }
+        case DNP3_OBJECT_CODE(70, 3): {
+            DNP3ObjectG70V3 *object = (DNP3ObjectG70V3 *)point;
+            if (object->filename != NULL) {
+                SCFree(object->filename);
+            }
+            break;
+        }
+        case DNP3_OBJECT_CODE(70, 7): {
+            DNP3ObjectG70V7 *object = (DNP3ObjectG70V7 *)point;
+            if (object->filename != NULL) {
+                SCFree(object->filename);
+            }
+            break;
+        }
+        case DNP3_OBJECT_CODE(70, 8): {
+            DNP3ObjectG70V8 *object = (DNP3ObjectG70V8 *)point;
+            if (object->file_specification != NULL) {
+                SCFree(object->file_specification);
+            }
+            break;
+        }
         case DNP3_OBJECT_CODE(83, 1): {
-            DNP3ObjectG83V1 *object = (DNP3ObjectG83V1 *) point;
+            DNP3ObjectG83V1 *object = (DNP3ObjectG83V1 *)point;
             if (object->data_objects != NULL) {
                 SCFree(object->data_objects);
             }
             break;
         }
         case DNP3_OBJECT_CODE(120, 1): {
-            DNP3ObjectG120V1 *object = (DNP3ObjectG120V1 *) point;
+            DNP3ObjectG120V1 *object = (DNP3ObjectG120V1 *)point;
             if (object->challenge_data != NULL) {
                 SCFree(object->challenge_data);
             }
             break;
         }
         case DNP3_OBJECT_CODE(120, 2): {
-            DNP3ObjectG120V2 *object = (DNP3ObjectG120V2 *) point;
+            DNP3ObjectG120V2 *object = (DNP3ObjectG120V2 *)point;
             if (object->mac_value != NULL) {
                 SCFree(object->mac_value);
             }
             break;
         }
         case DNP3_OBJECT_CODE(120, 5): {
-            DNP3ObjectG120V5 *object = (DNP3ObjectG120V5 *) point;
+            DNP3ObjectG120V5 *object = (DNP3ObjectG120V5 *)point;
             if (object->challenge_data != NULL) {
                 SCFree(object->challenge_data);
             }
@@ -9029,28 +8978,38 @@ void DNP3FreeObjectPoint(int group, int variation, void *point)
             break;
         }
         case DNP3_OBJECT_CODE(120, 6): {
-            DNP3ObjectG120V6 *object = (DNP3ObjectG120V6 *) point;
+            DNP3ObjectG120V6 *object = (DNP3ObjectG120V6 *)point;
             if (object->wrapped_key_data != NULL) {
                 SCFree(object->wrapped_key_data);
             }
             break;
         }
+        case DNP3_OBJECT_CODE(120, 7): {
+            DNP3ObjectG120V7 *object = (DNP3ObjectG120V7 *)point;
+            if (object->error_text != NULL) {
+                SCFree(object->error_text);
+            }
+            break;
+        }
         case DNP3_OBJECT_CODE(120, 8): {
-            DNP3ObjectG120V8 *object = (DNP3ObjectG120V8 *) point;
+            DNP3ObjectG120V8 *object = (DNP3ObjectG120V8 *)point;
             if (object->certificate != NULL) {
                 SCFree(object->certificate);
             }
             break;
         }
         case DNP3_OBJECT_CODE(120, 9): {
-            DNP3ObjectG120V9 *object = (DNP3ObjectG120V9 *) point;
+            DNP3ObjectG120V9 *object = (DNP3ObjectG120V9 *)point;
             if (object->mac_value != NULL) {
                 SCFree(object->mac_value);
             }
             break;
         }
         case DNP3_OBJECT_CODE(120, 10): {
-            DNP3ObjectG120V10 *object = (DNP3ObjectG120V10 *) point;
+            DNP3ObjectG120V10 *object = (DNP3ObjectG120V10 *)point;
+            if (object->username != NULL) {
+                SCFree(object->username);
+            }
             if (object->user_public_key != NULL) {
                 SCFree(object->user_public_key);
             }
@@ -9060,35 +9019,38 @@ void DNP3FreeObjectPoint(int group, int variation, void *point)
             break;
         }
         case DNP3_OBJECT_CODE(120, 11): {
-            DNP3ObjectG120V11 *object = (DNP3ObjectG120V11 *) point;
+            DNP3ObjectG120V11 *object = (DNP3ObjectG120V11 *)point;
+            if (object->username != NULL) {
+                SCFree(object->username);
+            }
             if (object->master_challenge_data != NULL) {
                 SCFree(object->master_challenge_data);
             }
             break;
         }
         case DNP3_OBJECT_CODE(120, 12): {
-            DNP3ObjectG120V12 *object = (DNP3ObjectG120V12 *) point;
+            DNP3ObjectG120V12 *object = (DNP3ObjectG120V12 *)point;
             if (object->challenge_data != NULL) {
                 SCFree(object->challenge_data);
             }
             break;
         }
         case DNP3_OBJECT_CODE(120, 13): {
-            DNP3ObjectG120V13 *object = (DNP3ObjectG120V13 *) point;
+            DNP3ObjectG120V13 *object = (DNP3ObjectG120V13 *)point;
             if (object->encrypted_update_key_data != NULL) {
                 SCFree(object->encrypted_update_key_data);
             }
             break;
         }
         case DNP3_OBJECT_CODE(120, 14): {
-            DNP3ObjectG120V14 *object = (DNP3ObjectG120V14 *) point;
+            DNP3ObjectG120V14 *object = (DNP3ObjectG120V14 *)point;
             if (object->digital_signature != NULL) {
                 SCFree(object->digital_signature);
             }
             break;
         }
         case DNP3_OBJECT_CODE(120, 15): {
-            DNP3ObjectG120V15 *object = (DNP3ObjectG120V15 *) point;
+            DNP3ObjectG120V15 *object = (DNP3ObjectG120V15 *)point;
             if (object->mac != NULL) {
                 SCFree(object->mac);
             }
@@ -9106,9 +9068,8 @@ void DNP3FreeObjectPoint(int group, int variation, void *point)
  * \retval 0 on success. On failure a positive integer corresponding
  *     to a DNP3 application layer event will be returned.
  */
-int DNP3DecodeObject(int group, int variation, const uint8_t **buf,
-    uint32_t *len, uint8_t prefix_code, uint32_t start,
-    uint32_t count, DNP3PointList *points)
+int DNP3DecodeObject(int group, int variation, const uint8_t **buf, uint16_t *len,
+        uint8_t prefix_code, uint32_t start, uint32_t count, DNP3PointList *points)
 {
     int rc = 0;
 

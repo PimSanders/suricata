@@ -32,7 +32,6 @@
 #ifdef PROFILING
 #include "tm-threads.h"
 #include "conf.h"
-#include "util-unittest.h"
 #include "util-byte.h"
 #include "util-profiling-locks.h"
 #include "util-conf.h"
@@ -1266,7 +1265,6 @@ const char *PacketProfileLoggerIdToString(LoggerId id)
 {
     switch (id) {
         CASE_CODE(LOGGER_UNDEFINED);
-        CASE_CODE(LOGGER_HTTP);
         CASE_CODE(LOGGER_TLS_STORE);
         CASE_CODE(LOGGER_TLS_STORE_CLIENT);
         CASE_CODE(LOGGER_TLS);

@@ -113,6 +113,10 @@ const struct DecodeEvents_ DEvents[] = {
             "decoder.icmpv4.ipv4_unknown_ver",
             ICMPV4_IPV4_UNKNOWN_VER,
     },
+    {
+            "decoder.icmpv4.ipv4_emb_addr_mismatch",
+            ICMPV4_IPV4_EMB_ADDR_MISMATCH,
+    },
 
     /* ICMPv6 EVENTS */
     {
@@ -264,6 +268,10 @@ const struct DecodeEvents_ DEvents[] = {
     {
             "decoder.tcp.opt_duplicate",
             TCP_OPT_DUPLICATE,
+    },
+    {
+            "decoder.tcp.opt_wscale_over_max",
+            TCP_OPT_WSCALE_OVER_MAX,
     },
 
     /* UDP EVENTS */
@@ -467,6 +475,34 @@ const struct DecodeEvents_ DEvents[] = {
             "decoder.sctp.pkt_too_small",
             SCTP_PKT_TOO_SMALL,
     },
+    {
+            "decoder.sctp.chunk_too_small",
+            SCTP_CHUNK_TOO_SMALL,
+    },
+    {
+            "decoder.sctp.chunk_len_invalid",
+            SCTP_CHUNK_LEN_INVALID,
+    },
+    {
+            "decoder.sctp.init_chunk_bundled",
+            SCTP_INIT_CHUNK_BUNDLED,
+    },
+    {
+            "decoder.sctp.init_with_non_zero_vtag",
+            SCTP_INIT_WITH_NON_ZERO_VTAG,
+    },
+    {
+            "decoder.sctp.data_with_zero_vtag",
+            SCTP_DATA_WITH_ZERO_VTAG,
+    },
+    {
+            "decoder.sctp.too_many_chunks",
+            SCTP_TOO_MANY_CHUNKS,
+    },
+    {
+            "decoder.sctp.too_many_data_chunks",
+            SCTP_TOO_MANY_DATA_CHUNKS,
+    },
 
     /* ESP EVENTS */
     {
@@ -575,6 +611,10 @@ const struct DecodeEvents_ DEvents[] = {
             "decoder.erspan.too_many_vlan_layers",
             ERSPAN_TOO_MANY_VLAN_LAYERS,
     },
+    {
+            "decoder.erspan.unsupported_encapsulation",
+            ERSPAN_UNSUPPORTED_ENCAPSULATION,
+    },
 
     /* Cisco Fabric Path/DCE events. */
     {
@@ -612,6 +652,20 @@ const struct DecodeEvents_ DEvents[] = {
     {
             "decoder.nsh.unknown_payload",
             NSH_UNKNOWN_PAYLOAD,
+    },
+
+    /* IGMP events */
+    {
+            "decoder.igmp.pkt_too_small",
+            IGMP_PKT_TOO_SMALL,
+    },
+    {
+            "decoder.igmp.v3_pkt_too_small",
+            IGMP_V3_PKT_TOO_SMALL,
+    },
+    {
+            "decoder.igmp.malformed",
+            IGMP_MALFORMED,
     },
 
     /* GENERIC EVENTS */
@@ -900,12 +954,20 @@ const struct DecodeEvents_ DEvents[] = {
             STREAM_REASSEMBLY_INSERT_LIMIT,
     },
     {
+            "stream.reassembly_region_limit",
+            STREAM_REASSEMBLY_REGION_LIMIT,
+    },
+    {
             "stream.reassembly_insert_invalid",
             STREAM_REASSEMBLY_INSERT_INVALID,
     },
     {
             "stream.reassembly_urgent_oob_limit_reached",
             STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED,
+    },
+    {
+            "stream.reassembly_urgent_oob_not_kept",
+            STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT,
     },
 
     /* ARP EVENTS */

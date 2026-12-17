@@ -64,9 +64,9 @@ void DetectTlsRandomTimeRegister(void)
 
     /* Register engine for Server random */
     DetectAppLayerInspectEngineRegister("tls.random_time", ALPROTO_TLS, SIG_FLAG_TOSERVER,
-            TLS_STATE_CLIENT_HELLO_DONE, DetectEngineInspectBufferGeneric, GetRandomTimeData);
+            TLS_STATE_CLIENT_HELLO, DetectEngineInspectBufferGeneric, GetRandomTimeData);
     DetectAppLayerMpmRegister("tls.random_time", SIG_FLAG_TOSERVER, 2, PrefilterGenericMpmRegister,
-            GetRandomTimeData, ALPROTO_TLS, TLS_STATE_CLIENT_HELLO_DONE);
+            GetRandomTimeData, ALPROTO_TLS, TLS_STATE_CLIENT_HELLO);
 
     /* Register engine for Client random */
     DetectAppLayerInspectEngineRegister("tls.random_time", ALPROTO_TLS, SIG_FLAG_TOCLIENT,
@@ -91,9 +91,9 @@ void DetectTlsRandomBytesRegister(void)
 
     /* Register engine for Server random */
     DetectAppLayerInspectEngineRegister("tls.random_bytes", ALPROTO_TLS, SIG_FLAG_TOSERVER,
-            TLS_STATE_CLIENT_HELLO_DONE, DetectEngineInspectBufferGeneric, GetRandomBytesData);
+            TLS_STATE_CLIENT_HELLO, DetectEngineInspectBufferGeneric, GetRandomBytesData);
     DetectAppLayerMpmRegister("tls.random_bytes", SIG_FLAG_TOSERVER, 2, PrefilterGenericMpmRegister,
-            GetRandomBytesData, ALPROTO_TLS, TLS_STATE_CLIENT_HELLO_DONE);
+            GetRandomBytesData, ALPROTO_TLS, TLS_STATE_CLIENT_HELLO);
 
     /* Register engine for Client random */
     DetectAppLayerInspectEngineRegister("tls.random_bytes", ALPROTO_TLS, SIG_FLAG_TOCLIENT,
@@ -205,7 +205,7 @@ static InspectionBuffer *GetRandomTimeData(DetectEngineThreadCtx *det_ctx,
         const DetectEngineTransforms *transforms, Flow *f, const uint8_t flow_flags, void *txv,
         const int list_id)
 {
-    InspectionBuffer *buffer = InspectionBufferGet(det_ctx, list_id);
+    InspectionBuffer *buffer = SCInspectionBufferGet(det_ctx, list_id);
     if (buffer->inspect == NULL) {
         const SSLState *ssl_state = (SSLState *)f->alstate;
         if (flow_flags & STREAM_TOSERVER) {
@@ -215,15 +215,14 @@ static InspectionBuffer *GetRandomTimeData(DetectEngineThreadCtx *det_ctx,
             if (!(ssl_state->flags & TLS_TC_RANDOM_SET))
                 return NULL;
         }
-        const uint32_t data_len = DETECT_TLS_RANDOM_TIME_LEN;
         const uint8_t *data;
         if (flow_flags & STREAM_TOSERVER) {
             data = ssl_state->client_connp.random;
         } else {
             data = ssl_state->server_connp.random;
         }
-        InspectionBufferSetupAndApplyTransforms(
-                det_ctx, list_id, buffer, data, data_len, transforms);
+        SCInspectionBufferSetupAndApplyTransforms(
+                det_ctx, list_id, buffer, data, DETECT_TLS_RANDOM_TIME_LEN, transforms);
     }
     return buffer;
 }
@@ -232,7 +231,7 @@ static InspectionBuffer *GetRandomBytesData(DetectEngineThreadCtx *det_ctx,
         const DetectEngineTransforms *transforms, Flow *f, const uint8_t flow_flags, void *txv,
         const int list_id)
 {
-    InspectionBuffer *buffer = InspectionBufferGet(det_ctx, list_id);
+    InspectionBuffer *buffer = SCInspectionBufferGet(det_ctx, list_id);
     if (buffer->inspect == NULL) {
         const SSLState *ssl_state = (SSLState *)f->alstate;
         if (flow_flags & STREAM_TOSERVER) {
@@ -242,15 +241,14 @@ static InspectionBuffer *GetRandomBytesData(DetectEngineThreadCtx *det_ctx,
             if (!(ssl_state->flags & TLS_TC_RANDOM_SET))
                 return NULL;
         }
-        const uint32_t data_len = DETECT_TLS_RANDOM_BYTES_LEN;
         const uint8_t *data;
         if (flow_flags & STREAM_TOSERVER) {
             data = ssl_state->client_connp.random + DETECT_TLS_RANDOM_TIME_LEN;
         } else {
             data = ssl_state->server_connp.random + DETECT_TLS_RANDOM_TIME_LEN;
         }
-        InspectionBufferSetupAndApplyTransforms(
-                det_ctx, list_id, buffer, data, data_len, transforms);
+        SCInspectionBufferSetupAndApplyTransforms(
+                det_ctx, list_id, buffer, data, DETECT_TLS_RANDOM_BYTES_LEN, transforms);
     }
     return buffer;
 }
@@ -259,7 +257,7 @@ static InspectionBuffer *GetRandomData(DetectEngineThreadCtx *det_ctx,
         const DetectEngineTransforms *transforms, Flow *f, const uint8_t flow_flags, void *txv,
         const int list_id)
 {
-    InspectionBuffer *buffer = InspectionBufferGet(det_ctx, list_id);
+    InspectionBuffer *buffer = SCInspectionBufferGet(det_ctx, list_id);
     if (buffer->inspect == NULL) {
         const SSLState *ssl_state = (SSLState *)f->alstate;
         if (flow_flags & STREAM_TOSERVER) {
@@ -269,15 +267,14 @@ static InspectionBuffer *GetRandomData(DetectEngineThreadCtx *det_ctx,
             if (!(ssl_state->flags & TLS_TC_RANDOM_SET))
                 return NULL;
         }
-        const uint32_t data_len = TLS_RANDOM_LEN;
         const uint8_t *data;
         if (flow_flags & STREAM_TOSERVER) {
             data = ssl_state->client_connp.random;
         } else {
             data = ssl_state->server_connp.random;
         }
-        InspectionBufferSetupAndApplyTransforms(
-                det_ctx, list_id, buffer, data, data_len, transforms);
+        SCInspectionBufferSetupAndApplyTransforms(
+                det_ctx, list_id, buffer, data, TLS_RANDOM_LEN, transforms);
     }
     return buffer;
 }

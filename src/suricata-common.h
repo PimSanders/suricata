@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2022 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -45,8 +45,16 @@ extern "C"
 /* clang analyzer acts as DEBUG_VALIDATION in some places, so
  * force this so #ifdef DEBUG_VALIDATION code gets included */
 #define DEBUG_VALIDATION 1
+
+    /* function prototype to be used to filter taints. To be used
+     * through the DEBUG_VALIDATE_MARK_SANITIZED macro. The scan-build
+     * taint config will then consider this in the taint analysis. */
+    void ScanBuildMarkSanitized(const void *);
 #endif
 
+#if CPPCHECK == 1
+#define __has_feature(x) 0
+#endif
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define SC_ADDRESS_SANITIZER 1
@@ -117,6 +125,12 @@ extern "C"
 #include <ctype.h>
 #endif
 
+#if HAVE_MEMMOVE_S
+#ifndef __STDC_WANT_LIB_EXT1__
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
+#endif
+
 #if HAVE_STRING_H
 #include <string.h>
 #endif
@@ -166,16 +180,7 @@ typedef unsigned char u_char;
 
 #ifdef HAVE_SYSLOG_H
 #include <syslog.h>
-#else
-#ifdef OS_WIN32
-#include "win32-syslog.h"
-#endif /* OS_WIN32 */
 #endif /* HAVE_SYSLOG_H */
-
-#ifdef OS_WIN32
-#include "win32-misc.h"
-#include "win32-service.h"
-#endif /* OS_WIN32 */
 
 #if HAVE_SYS_TIME_H
 #include <sys/time.h>
@@ -478,7 +483,6 @@ typedef enum LoggerId {
     LOGGER_UNDEFINED,
 
     /* TX loggers first for low logger IDs */
-    LOGGER_HTTP,
     LOGGER_TLS_STORE,
     LOGGER_TLS_STORE_CLIENT,
     LOGGER_TLS,
@@ -526,13 +530,10 @@ typedef struct lua_State lua_State;
 #include "util-optimize.h"
 #include "util-time.h"
 #include "util-mem.h"
-#include "util-memcmp.h"
 #include "util-atomic.h"
+#ifdef UNITTESTS
 #include "util-unittest.h"
-
-// pseudo system headers
-#include "queue.h"
-#include "tree.h"
+#endif
 
 #ifndef HAVE_STRLCAT
 size_t strlcat(char *, const char *src, size_t siz);
@@ -558,6 +559,16 @@ char *strptime(const char * __restrict, const char * __restrict, struct tm * __r
 extern int coverage_unittests;
 extern int g_ut_modules;
 extern int g_ut_covered;
+
+static inline uint32_t SCSaturateAddU32(uint32_t a, uint32_t b)
+{
+    return a + b >= a ? a + b : UINT32_MAX;
+}
+
+static inline uint32_t SCSaturateSubU32(uint32_t a, uint32_t b)
+{
+    return a < b ? 0 : a - b;
+}
 
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof(arr[0]))
 

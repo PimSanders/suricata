@@ -19,6 +19,7 @@ use super::huffman;
 use crate::common::nom7::bits;
 use crate::detect::uint::{detect_parse_uint, DetectUintData};
 use crate::http2::http2::{HTTP2DynTable, HTTP2_MAX_TABLESIZE};
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use nom7::bits::streaming::take as take_bits;
 use nom7::bytes::complete::tag;
 use nom7::bytes::streaming::{take, take_while};
@@ -29,13 +30,11 @@ use nom7::number::streaming::{be_u16, be_u24, be_u32, be_u8};
 use nom7::sequence::tuple;
 use nom7::{Err, IResult};
 use std::fmt;
-use std::str::FromStr;
 use std::rc::Rc;
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use std::str::FromStr;
 
 #[repr(u8)]
-#[derive(EnumStringU8)]
-#[derive(Clone, Copy, PartialEq, Eq, FromPrimitive, Debug)]
+#[derive(EnumStringU8, Clone, Copy, PartialEq, Eq, FromPrimitive, Debug)]
 // parse GOAWAY, not GO_AWAY
 #[suricata(enum_string_style = "UPPERCASE")]
 pub enum HTTP2FrameType {
@@ -80,8 +79,7 @@ pub fn http2_parse_frame_header(i: &[u8]) -> IResult<&[u8], HTTP2FrameHeader> {
 }
 
 #[repr(u32)]
-#[derive(EnumStringU32)]
-#[derive(Clone, Copy, PartialEq, Eq, FromPrimitive, Debug)]
+#[derive(EnumStringU32, Clone, Copy, PartialEq, Eq, FromPrimitive, Debug)]
 #[suricata(enum_string_style = "LOG_UPPERCASE")]
 pub enum HTTP2ErrorCode {
     NoError = 0,
@@ -177,7 +175,7 @@ pub fn http2_parse_headers_priority(i: &[u8]) -> IResult<&[u8], HTTP2FrameHeader
 
 pub const HTTP2_STATIC_HEADERS_NUMBER: usize = 61;
 
-fn http2_frame_header_static(n: u64, dyn_headers: &HTTP2DynTable) -> Option<HTTP2FrameHeaderBlock> {
+fn http2_frame_header_static(n: u64, dyn_headers: &HTTP2DynTable) -> HTTP2FrameHeaderBlock {
     let (name, value) = match n {
         1 => (":authority", ""),
         2 => (":method", "GET"),
@@ -243,37 +241,21 @@ fn http2_frame_header_static(n: u64, dyn_headers: &HTTP2DynTable) -> Option<HTTP
         _ => ("", ""),
     };
     if !name.is_empty() {
-        return Some(HTTP2FrameHeaderBlock {
-            name: Rc::new(name.as_bytes().to_vec()),
-            value: Rc::new(value.as_bytes().to_vec()),
-            error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-            sizeupdate: 0,
+        return HTTP2FrameHeaderBlock::Value(HTTP2NameValue {
+            name: HTTP2HeaderValue::StaticIndexed(name.as_bytes()),
+            value: HTTP2HeaderValue::StaticIndexed(value.as_bytes()),
         });
     } else {
         //use dynamic table
         if n == 0 {
-            return Some(HTTP2FrameHeaderBlock {
-                name: Rc::new(Vec::new()),
-                value: Rc::new(Vec::new()),
-                error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIndex0,
-                sizeupdate: 0,
-            });
-        } else if dyn_headers.table.len() + HTTP2_STATIC_HEADERS_NUMBER < n as usize {
-            return Some(HTTP2FrameHeaderBlock {
-                name: Rc::new(Vec::new()),
-                value: Rc::new(Vec::new()),
-                error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeNotIndexed,
-                sizeupdate: 0,
-            });
+            return HTTP2FrameHeaderBlock::Error(HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIndex0);
+        } else if n > (dyn_headers.table.len() + HTTP2_STATIC_HEADERS_NUMBER) as u64 {
+            return HTTP2FrameHeaderBlock::Error(
+                HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeNotIndexed,
+            );
         } else {
             let indyn = dyn_headers.table.len() - (n as usize - HTTP2_STATIC_HEADERS_NUMBER);
-            let headcopy = HTTP2FrameHeaderBlock {
-                name: dyn_headers.table[indyn].name.clone(),
-                value: dyn_headers.table[indyn].value.clone(),
-                error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-                sizeupdate: 0,
-            };
-            return Some(headcopy);
+            return dyn_headers.table[indyn].dynamic_indexed_clone();
         }
     }
 }
@@ -282,7 +264,6 @@ fn http2_frame_header_static(n: u64, dyn_headers: &HTTP2DynTable) -> Option<HTTP
 #[derive(Copy, Clone, PartialOrd, PartialEq, Eq, Debug)]
 pub enum HTTP2HeaderDecodeStatus {
     HTTP2HeaderDecodeSuccess = 0,
-    HTTP2HeaderDecodeSizeUpdate = 1,
     HTTP2HeaderDecodeError = 0x80,
     HTTP2HeaderDecodeNotIndexed = 0x81,
     HTTP2HeaderDecodeIntegerOverflow = 0x82,
@@ -296,13 +277,85 @@ impl fmt::Display for HTTP2HeaderDecodeStatus {
 }
 
 #[derive(Clone, Debug)]
-pub struct HTTP2FrameHeaderBlock {
-    // Use Rc reference counted so that indexed headers do not get copied.
-    // Otherwise, this leads to quadratic complexity in memory occupation.
-    pub name: Rc<Vec<u8>>,
-    pub value: Rc<Vec<u8>>,
-    pub error: HTTP2HeaderDecodeStatus,
-    pub sizeupdate: u64,
+pub enum HTTP2FrameHeaderBlock {
+    Error(HTTP2HeaderDecodeStatus),
+    SizeUpdate(u64),
+    Value(HTTP2NameValue),
+}
+
+#[derive(Clone, Debug)]
+pub struct HTTP2NameValue {
+    pub name: HTTP2HeaderValue,
+    pub value: HTTP2HeaderValue,
+}
+
+#[derive(Clone, Debug)]
+pub enum HTTP2HeaderValue {
+    StaticIndexed(&'static [u8]),
+    DynamicIndexed(Rc<Vec<u8>>),
+    Dynamic(Vec<u8>),
+}
+
+impl HTTP2HeaderValue {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::StaticIndexed(value) => value,
+            Self::DynamicIndexed(value) => value,
+            Self::Dynamic(value) => value,
+        }
+    }
+
+    fn to_dynamic_indexed(&self) -> Self {
+        match self {
+            Self::StaticIndexed(value) => Self::StaticIndexed(value),
+            Self::DynamicIndexed(value) => Self::DynamicIndexed(value.clone()),
+            Self::Dynamic(value) => Self::DynamicIndexed(Rc::new(value.clone())),
+        }
+    }
+}
+
+impl HTTP2FrameHeaderBlock {
+    pub fn name(&self) -> &[u8] {
+        match self {
+            Self::Value(name_value) => name_value.name.as_bytes(),
+            Self::Error(_) | Self::SizeUpdate(_) => &[],
+        }
+    }
+
+    pub fn value(&self) -> &[u8] {
+        match self {
+            Self::Value(name_value) => name_value.value.as_bytes(),
+            Self::Error(_) | Self::SizeUpdate(_) => &[],
+        }
+    }
+
+    pub fn status(&self) -> HTTP2HeaderDecodeStatus {
+        match self {
+            Self::Error(status) => *status,
+            Self::SizeUpdate(_) => HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
+            Self::Value(_) => HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
+        }
+    }
+
+    pub fn dynamic_value(&self) -> Option<&Rc<Vec<u8>>> {
+        match self {
+            Self::Value(HTTP2NameValue {
+                value: HTTP2HeaderValue::DynamicIndexed(value),
+                ..
+            }) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn dynamic_indexed_clone(&self) -> Self {
+        match self {
+            Self::Value(name_value) => Self::Value(HTTP2NameValue {
+                name: name_value.name.to_dynamic_indexed(),
+                value: name_value.value.to_dynamic_indexed(),
+            }),
+            _ => Self::Error(HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeNotIndexed),
+        }
+    }
 }
 
 fn http2_parse_headers_block_indexed<'a>(
@@ -316,10 +369,7 @@ fn http2_parse_headers_block_indexed<'a>(
     }
     let (i2, indexed) = parser(input)?;
     let (i3, indexreal) = http2_parse_var_uint(i2, indexed.1 as u64, 0x7F)?;
-    match http2_frame_header_static(indexreal, dyn_headers) {
-        Some(h) => Ok((i3, h)),
-        _ => Err(Err::Error(make_error(i3, ErrorKind::MapOpt))),
-    }
+    Ok((i3, http2_frame_header_static(indexreal, dyn_headers)))
 }
 
 fn http2_parse_headers_block_string(input: &[u8]) -> IResult<&[u8], Vec<u8>> {
@@ -328,6 +378,9 @@ fn http2_parse_headers_block_string(input: &[u8]) -> IResult<&[u8], Vec<u8>> {
     }
     let (i1, huffslen) = parser(input)?;
     let (i2, stringlen) = http2_parse_var_uint(i1, huffslen.1 as u64, 0x7F)?;
+    if stringlen > u32::MAX as u64 {
+        return Err(Err::Error(make_error(i2, ErrorKind::LengthValue)));
+    }
     let (i3, data) = take(stringlen as usize)(i2)?;
     if huffslen.0 == 0 {
         return Ok((i3, data.to_vec()));
@@ -340,34 +393,28 @@ fn http2_parse_headers_block_string(input: &[u8]) -> IResult<&[u8], Vec<u8>> {
 fn http2_parse_headers_block_literal_common<'a>(
     input: &'a [u8], index: u64, dyn_headers: &HTTP2DynTable,
 ) -> IResult<&'a [u8], HTTP2FrameHeaderBlock> {
-    let (i3, name, error) = if index == 0 {
+    let (i3, name) = if index == 0 {
         match http2_parse_headers_block_string(input) {
-            Ok((r, n)) => Ok((r, Rc::new(n), HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess)),
+            Ok((r, n)) => Ok((r, HTTP2HeaderValue::Dynamic(n))),
             Err(e) => Err(e),
         }
     } else {
         match http2_frame_header_static(index, dyn_headers) {
-            Some(x) => Ok((
-                input,
-                x.name,
-                HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess,
-            )),
-            None => Ok((
-                input,
-                Rc::new(Vec::new()),
-                HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeNotIndexed,
-            )),
+            HTTP2FrameHeaderBlock::Value(HTTP2NameValue { name, .. }) => Ok((input, name)),
+            // in case we have a not indexed name, just produce an empty string
+            // so that we can go on with later headers in midstream/gap case
+            HTTP2FrameHeaderBlock::Error(_) | HTTP2FrameHeaderBlock::SizeUpdate(_) => {
+                Ok((input, HTTP2HeaderValue::Dynamic(Vec::new())))
+            }
         }
     }?;
     let (i4, value) = http2_parse_headers_block_string(i3)?;
     return Ok((
         i4,
-        HTTP2FrameHeaderBlock {
+        HTTP2FrameHeaderBlock::Value(HTTP2NameValue {
             name,
-            value: Rc::new(value),
-            error,
-            sizeupdate: 0,
-        },
+            value: HTTP2HeaderValue::Dynamic(value),
+        }),
     ));
 }
 
@@ -385,22 +432,18 @@ fn http2_parse_headers_block_literal_incindex<'a>(
     let r = http2_parse_headers_block_literal_common(i3, indexreal, dyn_headers);
     match r {
         Ok((r, head)) => {
-            let headcopy = HTTP2FrameHeaderBlock {
-                name: head.name.clone(),
-                value: head.value.clone(),
-                error: head.error,
-                sizeupdate: 0,
-            };
-            if head.error == HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess {
-                dyn_headers.current_size += 32 + headcopy.name.len() + headcopy.value.len();
+            let headcopy = head.dynamic_indexed_clone();
+            let head = headcopy.clone();
+            if head.status() == HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess {
+                dyn_headers.current_size += 32 + headcopy.name().len() + headcopy.value().len();
                 //in case of overflow, best effort is to keep first headers
                 if dyn_headers.overflow > 0 {
                     if dyn_headers.overflow == 1 {
                         if dyn_headers.current_size <= (unsafe { HTTP2_MAX_TABLESIZE } as usize) {
                             //overflow had not yet happened
                             dyn_headers.table.push(headcopy);
-                        } else if dyn_headers.current_size > dyn_headers.max_size {
-                            //overflow happens, we cannot replace evicted headers
+                        } else {
+                            //overflow happens, we cannot record new headers
                             dyn_headers.overflow = 2;
                         }
                     }
@@ -412,8 +455,8 @@ fn http2_parse_headers_block_literal_incindex<'a>(
                     && toremove < dyn_headers.table.len()
                 {
                     dyn_headers.current_size -= 32
-                        + dyn_headers.table[toremove].name.len()
-                        + dyn_headers.table[toremove].value.len();
+                        + dyn_headers.table[toremove].name().len()
+                        + dyn_headers.table[toremove].value().len();
                     toremove += 1;
                 }
                 dyn_headers.table.drain(0..toremove);
@@ -491,6 +534,16 @@ fn http2_parse_headers_block_dynamic_size<'a>(
     }
     let (i2, maxsize) = parser(input)?;
     let (i3, maxsize2) = http2_parse_var_uint(i2, maxsize.1 as u64, 0x1F)?;
+    if maxsize2 > u32::MAX as u64 {
+        // do not accept size update bigger than u32::max
+        // RFC 7541 section 6.3 says this size must be lower than
+        // the one from the SETTINGS frame which is a u32
+        // so return an HTTP2FrameHeaderBlock indicating the error HTTP2HeaderDecodeIntegerOverflow
+        return Ok((
+            i3,
+            HTTP2FrameHeaderBlock::Error(HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow),
+        ));
+    }
     if (maxsize2 as usize) < dyn_headers.max_size {
         //dyn_headers.max_size is updated later with all headers
         //may evict entries
@@ -499,21 +552,20 @@ fn http2_parse_headers_block_dynamic_size<'a>(
             // we check dyn_headers.table as we may be in best effort
             // because the previous maxsize was too big for us to retain all the headers
             dyn_headers.current_size -= 32
-                + dyn_headers.table[toremove].name.len()
-                + dyn_headers.table[toremove].value.len();
+                + dyn_headers.table[toremove].name().len()
+                + dyn_headers.table[toremove].value().len();
             toremove += 1;
         }
         dyn_headers.table.drain(0..toremove);
+        if maxsize2 <= unsafe { HTTP2_MAX_TABLESIZE.into() } {
+            dyn_headers.overflow = 0;
+        }
+    } else if maxsize2 > unsafe { HTTP2_MAX_TABLESIZE.into() } {
+        //mark potential overflow
+        dyn_headers.overflow = 1;
     }
-    return Ok((
-        i3,
-        HTTP2FrameHeaderBlock {
-            name: Rc::new(Vec::new()),
-            value: Rc::new(Vec::new()),
-            error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSizeUpdate,
-            sizeupdate: maxsize2,
-        },
-    ));
+    dyn_headers.max_size = maxsize2 as usize;
+    return Ok((i3, HTTP2FrameHeaderBlock::SizeUpdate(maxsize2)));
 }
 
 fn http2_parse_headers_block<'a>(
@@ -547,14 +599,19 @@ pub const HTTP2_FLAG_HEADER_PADDED: u8 = 0x8;
 const HTTP2_FLAG_HEADER_PRIORITY: u8 = 0x20;
 
 fn http2_parse_headers_blocks<'a>(
-    input: &'a [u8], dyn_headers: &mut HTTP2DynTable,
+    input: &'a [u8], dyn_headers: &mut HTTP2DynTable, max_headers: usize,
 ) -> IResult<&'a [u8], Vec<HTTP2FrameHeaderBlock>> {
     let mut blocks = Vec::new();
     let mut i3 = input;
     while !i3.is_empty() {
         match http2_parse_headers_block(i3, dyn_headers) {
             Ok((rem, b)) => {
-                blocks.push(b);
+                if blocks.len() <= max_headers {
+                    // allow to put one more than the limit
+                    // so that caller handle_headers detects
+                    // we cross the limit
+                    blocks.push(b);
+                }
                 debug_validate_bug_on!(i3.len() == rem.len());
                 if i3.len() == rem.len() {
                     //infinite loop
@@ -565,12 +622,9 @@ fn http2_parse_headers_blocks<'a>(
             Err(Err::Error(ref err)) => {
                 // if we error from http2_parse_var_uint, we keep the first parsed headers
                 if err.code == ErrorKind::LengthValue {
-                    blocks.push(HTTP2FrameHeaderBlock {
-                        name: Rc::new(Vec::new()),
-                        value: Rc::new(Vec::new()),
-                        error: HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow,
-                        sizeupdate: 0,
-                    });
+                    blocks.push(HTTP2FrameHeaderBlock::Error(
+                        HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow,
+                    ));
                     break;
                 }
             }
@@ -582,15 +636,49 @@ fn http2_parse_headers_blocks<'a>(
     return Ok((i3, blocks));
 }
 
+pub(super) fn get_frame_headers_hpack(
+    input: &[u8], flags: u8,
+) -> IResult<&[u8], HTTP2FrameHeaders> {
+    let (i2, padlength) = cond(flags & HTTP2_FLAG_HEADER_PADDED != 0, be_u8)(input)?;
+    let (i3, priority) = cond(
+        flags & HTTP2_FLAG_HEADER_PRIORITY != 0,
+        http2_parse_headers_priority,
+    )(i2)?;
+    let i3 = if let Some(pl) = padlength {
+        if (pl as usize) > i3.len() {
+            return Err(Err::Error(make_error(input, ErrorKind::LengthValue)));
+        }
+        &i3[..i3.len() - pl as usize]
+    } else {
+        i3
+    };
+    return Ok((
+        i3,
+        HTTP2FrameHeaders {
+            padlength,
+            priority,
+            blocks: Vec::new(),
+        },
+    ));
+}
+
 pub fn http2_parse_frame_headers<'a>(
-    input: &'a [u8], flags: u8, dyn_headers: &mut HTTP2DynTable,
+    input: &'a [u8], flags: u8, dyn_headers: &mut HTTP2DynTable, max_headers: usize,
 ) -> IResult<&'a [u8], HTTP2FrameHeaders> {
     let (i2, padlength) = cond(flags & HTTP2_FLAG_HEADER_PADDED != 0, be_u8)(input)?;
     let (i3, priority) = cond(
         flags & HTTP2_FLAG_HEADER_PRIORITY != 0,
         http2_parse_headers_priority,
     )(i2)?;
-    let (i3, blocks) = http2_parse_headers_blocks(i3, dyn_headers)?;
+    let i3 = if let Some(pl) = padlength {
+        if (pl as usize) > i3.len() {
+            return Err(Err::Error(make_error(input, ErrorKind::LengthValue)));
+        }
+        &i3[..i3.len() - pl as usize]
+    } else {
+        i3
+    };
+    let (i3, blocks) = http2_parse_headers_blocks(i3, dyn_headers, max_headers)?;
     return Ok((
         i3,
         HTTP2FrameHeaders {
@@ -610,11 +698,19 @@ pub struct HTTP2FramePushPromise {
 }
 
 pub fn http2_parse_frame_push_promise<'a>(
-    input: &'a [u8], flags: u8, dyn_headers: &mut HTTP2DynTable,
+    input: &'a [u8], flags: u8, dyn_headers: &mut HTTP2DynTable, max_headers: usize,
 ) -> IResult<&'a [u8], HTTP2FramePushPromise> {
     let (i2, padlength) = cond(flags & HTTP2_FLAG_HEADER_PADDED != 0, be_u8)(input)?;
     let (i3, stream_id) = bits(tuple((take_bits(1u8), take_bits(31u32))))(i2)?;
-    let (i3, blocks) = http2_parse_headers_blocks(i3, dyn_headers)?;
+    let i3 = if let Some(pl) = padlength {
+        if (pl as usize) > i3.len() {
+            return Err(Err::Error(make_error(input, ErrorKind::LengthValue)));
+        }
+        &i3[..i3.len() - pl as usize]
+    } else {
+        i3
+    };
+    let (i3, blocks) = http2_parse_headers_blocks(i3, dyn_headers, max_headers)?;
     return Ok((
         i3,
         HTTP2FramePushPromise {
@@ -629,13 +725,23 @@ pub fn http2_parse_frame_push_promise<'a>(
 #[derive(Clone, Debug)]
 pub struct HTTP2FrameContinuation {
     pub blocks: Vec<HTTP2FrameHeaderBlock>,
+    // not in the contination frame itself,
+    // but inherited from parent headers frame,
+    // so as to update progress
+    pub end_stream: bool,
 }
 
 pub fn http2_parse_frame_continuation<'a>(
-    input: &'a [u8], dyn_headers: &mut HTTP2DynTable,
+    input: &'a [u8], dyn_headers: &mut HTTP2DynTable, max_headers: usize,
 ) -> IResult<&'a [u8], HTTP2FrameContinuation> {
-    let (i3, blocks) = http2_parse_headers_blocks(input, dyn_headers)?;
-    return Ok((i3, HTTP2FrameContinuation { blocks }));
+    let (i3, blocks) = http2_parse_headers_blocks(input, dyn_headers, max_headers)?;
+    return Ok((
+        i3,
+        HTTP2FrameContinuation {
+            blocks,
+            end_stream: false,
+        },
+    ));
 }
 
 #[repr(u16)]
@@ -648,7 +754,7 @@ pub enum HTTP2SettingsId {
     MaxFrameSize = 5,
     MaxHeaderListSize = 6,
     EnableConnectProtocol = 8, // rfc8441
-    NoRfc7540Priorities = 9, // rfc9218
+    NoRfc7540Priorities = 9,   // rfc9218
 }
 
 impl fmt::Display for HTTP2SettingsId {
@@ -683,15 +789,18 @@ pub struct DetectHTTP2settingsSigCtx {
 }
 
 pub fn http2_parse_settingsctx(i: &str) -> nom8::IResult<&str, DetectHTTP2settingsSigCtx> {
-    use nom8::Parser;
-    use nom8::bytes::complete::{is_a as is_a8, is_not as is_not8};
-    use nom8::combinator::{complete as complete8, map_opt as map_opt8, opt as opt8, rest as rest8};
     use nom8::branch::alt as alt8;
+    use nom8::bytes::complete::{is_a as is_a8, is_not as is_not8};
+    use nom8::combinator::{
+        complete as complete8, map_opt as map_opt8, opt as opt8, rest as rest8,
+    };
+    use nom8::Parser;
 
     let (i, _) = opt8(is_a8(" ")).parse(i)?;
     let (i, id) = map_opt8(alt8((complete8(is_not8(" <>=")), rest8)), |s: &str| {
         HTTP2SettingsId::from_str(s).ok()
-    }).parse(i)?;
+    })
+    .parse(i)?;
     let (i, value) = opt8(complete8(detect_parse_uint)).parse(i)?;
     Ok((i, DetectHTTP2settingsSigCtx { id, value }))
 }
@@ -703,7 +812,7 @@ pub struct HTTP2FrameSettings {
 }
 
 fn http2_parse_frame_setting(i: &[u8]) -> IResult<&[u8], HTTP2FrameSettings> {
-    let (i, id) = map_opt(be_u16, num::FromPrimitive::from_u16)(i)?;
+    let (i, id) = map_opt(be_u16, num_traits::FromPrimitive::from_u16)(i)?;
     let (i, value) = be_u32(i)?;
     Ok((i, HTTP2FrameSettings { id, value }))
 }
@@ -739,8 +848,8 @@ mod tests {
         match r0 {
             Ok((remainder, hd)) => {
                 // Check the first message.
-                assert_eq!(hd.name, ":method".as_bytes().to_vec().into());
-                assert_eq!(hd.value, "GET".as_bytes().to_vec().into());
+                assert_eq!(hd.name(), b":method");
+                assert_eq!(hd.value(), b"GET");
                 // And we should have no bytes left.
                 assert_eq!(remainder.len(), 0);
             }
@@ -756,8 +865,8 @@ mod tests {
         match r1 {
             Ok((remainder, hd)) => {
                 // Check the first message.
-                assert_eq!(hd.name, "accept".as_bytes().to_vec().into());
-                assert_eq!(hd.value, "*/*".as_bytes().to_vec().into());
+                assert_eq!(hd.name(), b"accept");
+                assert_eq!(hd.value(), b"*/*");
                 // And we should have no bytes left.
                 assert_eq!(remainder.len(), 0);
                 assert_eq!(dynh.table.len(), 1);
@@ -776,8 +885,8 @@ mod tests {
         match result {
             Ok((remainder, hd)) => {
                 // Check the first message.
-                assert_eq!(hd.name, ":authority".as_bytes().to_vec().into());
-                assert_eq!(hd.value, "localhost:3000".as_bytes().to_vec().into());
+                assert_eq!(hd.name(), b":authority");
+                assert_eq!(hd.value(), b"localhost:3000");
                 // And we should have no bytes left.
                 assert_eq!(remainder.len(), 0);
                 assert_eq!(dynh.table.len(), 2);
@@ -794,8 +903,8 @@ mod tests {
         match r3 {
             Ok((remainder, hd)) => {
                 // same as before
-                assert_eq!(hd.name, ":authority".as_bytes().to_vec().into());
-                assert_eq!(hd.value, "localhost:3000".as_bytes().to_vec().into());
+                assert_eq!(hd.name(), b":authority");
+                assert_eq!(hd.value(), b"localhost:3000");
                 // And we should have no bytes left.
                 assert_eq!(remainder.len(), 0);
                 assert_eq!(dynh.table.len(), 2);
@@ -811,7 +920,10 @@ mod tests {
         let r4 = http2_parse_headers_block(buf4, &mut dynh);
         match r4 {
             Ok((remainder, hd)) => {
-                assert_eq!(hd.error, HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIndex0);
+                assert_eq!(
+                    hd.status(),
+                    HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIndex0
+                );
                 assert_eq!(remainder.len(), 0);
                 assert_eq!(dynh.table.len(), 2);
             }
@@ -830,8 +942,8 @@ mod tests {
         match r2 {
             Ok((remainder, hd)) => {
                 // Check the first message.
-                assert_eq!(hd.name, ":path".as_bytes().to_vec().into());
-                assert_eq!(hd.value, "/doc/manual/html/index.html".as_bytes().to_vec().into());
+                assert_eq!(hd.name(), b":path");
+                assert_eq!(hd.value(), b"/doc/manual/html/index.html");
                 // And we should have no bytes left.
                 assert_eq!(remainder.len(), 0);
                 assert_eq!(dynh.table.len(), 2);

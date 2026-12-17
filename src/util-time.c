@@ -429,6 +429,18 @@ void CreateTimeString(const SCTime_t ts, char *str, size_t size)
 
 #endif /* defined(__OpenBSD__) */
 
+#ifdef UNITTESTS
+/** \brief Forget the local times cached by the calling thread, e.g. after the
+ *         timezone was changed */
+void SCLocalTimeCacheReset(void)
+{
+#ifdef TLS
+    memset(last_local_time, 0, sizeof(last_local_time));
+    memset(cached_minute_start, 0, sizeof(cached_minute_start));
+#endif
+}
+#endif
+
 /**
  * \brief Convert broken-down time to seconds since Unix epoch.
  *
@@ -462,7 +474,7 @@ time_t SCMkTimeUtc (struct tm *tp)
     result += tp->tm_min;
     result *= 60;
     result += tp->tm_sec;
-#ifndef OS_WIN32
+#if !defined(OS_WIN32) && !defined(__sun)
     if (tp->tm_gmtoff)
         result -= tp->tm_gmtoff;
 #endif
@@ -497,7 +509,7 @@ int SCStringPatternToTime (char *string, const char **patterns, int num_patterns
         tp->tm_hour = tp->tm_min = tp->tm_sec = 0;
         tp->tm_year = tp->tm_mon = tp->tm_mday = tp->tm_wday = INT_MIN;
         tp->tm_isdst = -1;
-#ifndef OS_WIN32
+#if !defined(OS_WIN32) && !defined(__sun)
         tp->tm_gmtoff = 0;
         tp->tm_zone = NULL;
 #endif
@@ -616,32 +628,6 @@ uint64_t SCParseTimeSizeString (const char *str)
     return (size * modifier);
 }
 
-/**
- * \brief Get seconds until a time unit changes.
- *
- * \param str   String containing time type (minute, hour, etc).
- * \param epoch Epoch time.
- *
- * \retval seconds.
- */
-uint64_t SCGetSecondsUntil (const char *str, time_t epoch)
-{
-    uint64_t seconds = 0;
-    struct tm tm;
-    memset(&tm, 0, sizeof(tm));
-    struct tm *tp = (struct tm *)SCLocalTime(epoch, &tm);
-
-    if (strcmp(str, "minute") == 0)
-        seconds = 60 - tp->tm_sec;
-    else if (strcmp(str, "hour") == 0)
-        seconds = (60 * (60 - tp->tm_min)) + (60 - tp->tm_sec);
-    else if (strcmp(str, "day") == 0)
-        seconds = (3600 * (24 - tp->tm_hour)) + (60 * (60 - tp->tm_min)) +
-                  (60 - tp->tm_sec);
-
-    return seconds;
-}
-
 uint64_t SCTimespecAsEpochMillis(const struct timespec* ts)
 {
     return ts->tv_sec * 1000L + ts->tv_nsec / 1000000L;
@@ -650,4 +636,43 @@ uint64_t SCTimespecAsEpochMillis(const struct timespec* ts)
 uint64_t TimeDifferenceMicros(struct timeval t0, struct timeval t1)
 {
     return (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_usec - t0.tv_usec);
+}
+
+#ifdef UNITTESTS
+static int CreateFormattedTimeStringTest01(void)
+{
+    /* strftime, which underpins CreateFormattedTimeString, does not seem to
+     * function properly on MinGW. */
+#ifndef __MINGW32__
+    struct tm tm;
+    tm.tm_sec = 0;
+    tm.tm_min = 30;
+    tm.tm_hour = 4;
+    tm.tm_mday = 13;
+    tm.tm_mon = 0;
+    tm.tm_year = 114;
+    tm.tm_wday = 1;
+    tm.tm_yday = 13;
+    tm.tm_isdst = -1;
+
+    /* mktime() interprets the broken-down time as local time and SCLocalTime()
+     * converts it back, so the result is independent of the active timezone.
+     * The CI runs this test under several timezones to guard that round trip. */
+    struct tm local_tm;
+    struct tm *t = SCLocalTime(mktime(&tm), &local_tm);
+
+    char buf[128] = { 0 };
+    CreateFormattedTimeString(t, "%m/%d/%y-%H:%M:%S", buf, sizeof(buf));
+
+    FAIL_IF(strcmp(buf, "01/13/14-04:30:00") != 0);
+#endif
+    PASS;
+}
+#endif /* UNITTESTS */
+
+void SCTimeRegisterTests(void)
+{
+#ifdef UNITTESTS
+    UtRegisterTest("CreateFormattedTimeStringTest01", CreateFormattedTimeStringTest01);
+#endif
 }

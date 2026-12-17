@@ -30,7 +30,6 @@
 #include "runmodes.h"
 #include "runmode-af-packet.h"
 #include "output.h"
-#include "log-httplog.h"
 
 #include "detect-engine.h"
 #include "detect-engine-mpm.h"
@@ -39,7 +38,6 @@
 #include "alert-debuglog.h"
 
 #include "util-debug.h"
-#include "util-time.h"
 #include "util-cpu.h"
 #include "util-affinity.h"
 #include "util-device-private.h"

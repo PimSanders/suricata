@@ -76,10 +76,12 @@ Legend:
 
 It is possible to use the ! for exceptions in contents as well.
 
-For example::
+For example:
+
+.. container:: example-rule
 
   alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"Outdated Firefox on
-  Windows"; content:"User-Agent|3A| Mozilla/5.0 |28|Windows|3B| ";
+  Windows"; content:"User-Agent\|3A\| Mozilla/5.0 \|28\|Windows\|3B\| ";
   content:"Firefox/3."; distance:0; content:!"Firefox/3.6.13";
   distance:-10; sid:9000000; rev:1;)
 
@@ -271,6 +273,70 @@ You can also use the negation (!) before isdataat.
 
 .. image:: payload-keywords/isdataat1.png
 
+absolute vs relative values
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The absolute ``isdataat`` checks will succeed if the offset used is
+**less than** the size of the inspection buffer.
+
+For *relative* ``isdataat`` checks, there is a **1 byte difference** vs
+the absolute handling.
+
+Matching will succeed if the relative offset is **less than or equal to**
+the size of the inspection buffer. This is different from absolute
+``isdataat`` checks.
+
+As an example, consider a 32 byte payload:
+
++---------------------------+--------+
+| rule statement            | Match? |
++---------------------------+--------+
+| ``isdataat:31;``          | Yes    |
++---------------------------+--------+
+| ``isdataat:32;``          | No     |
++---------------------------+--------+
+| ``isdataat:31,relative;`` | Yes    |
++---------------------------+--------+
+| ``isdataat:32,relative;`` | Yes    |
++---------------------------+--------+
+| ``isdataat:33,relative;`` | No     |
++---------------------------+--------+
+
+Another example, consider the following payload:
+
++-------+---+---+---+---+---+---+---+---+
+| Index | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
++-------+---+---+---+---+---+---+---+---+
+| Value | a | b | c | d | e | f | g | h |
++-------+---+---+---+---+---+---+---+---+
+
+Then the following rules match the payload as follows:
+
++----------------------------------------+--------+
+| Rule statement                         | Match? |
++----------------------------------------+--------+
+| ``isdataat:7;``                        | Yes    |
++----------------------------------------+--------+
+| ``isdataat:8;``                        | No     |
++----------------------------------------+--------+
+| ``isdataat:7,relative;``               | Yes    |
++----------------------------------------+--------+
+| ``isdataat:8,relative;``               | Yes    |
++----------------------------------------+--------+
+| ``isdataat:9,relative;``               | No     |
++----------------------------------------+--------+
+| ``payload:"c"; isdataat:4,relative;``  | Yes    |
++----------------------------------------+--------+
+| ``payload:"c"; isdataat:5,relative;``  | Yes    |
++----------------------------------------+--------+
+| ``payload:"c"; isdataat:6,relative;``  | No     |
++----------------------------------------+--------+
+
+These differences are also discussed in :doc:`differences-from-snort`.
+
+A discussion of this difference can be found at
+https://redmine.openinfosecfoundation.org/issues/8031
+
 absent
 ------
 
@@ -322,13 +388,23 @@ Examples of ``bsize`` in a rule:
 
    alert dns any any -> any any (msg:"bsize exact buffer size"; dns.query; content:"google.com"; bsize:10; sid:1; rev:1;)
 
+.. container:: example-rule
+
    alert dns any any -> any any (msg:"bsize less than value"; dns.query; content:"google.com"; bsize:<25; sid:2; rev:1;)
+
+.. container:: example-rule
 
    alert dns any any -> any any (msg:"bsize buffer less than or equal value"; dns.query; content:"google.com"; bsize:<=20; sid:3; rev:1;)
 
+.. container:: example-rule
+
    alert dns any any -> any any (msg:"bsize buffer greater than value"; dns.query; content:"google.com"; bsize:>8; sid:4; rev:1;)
 
+.. container:: example-rule
+
    alert dns any any -> any any (msg:"bsize buffer greater than or equal value"; dns.query; content:"google.com"; bsize:>=8; sid:5; rev:1;)
+
+.. container:: example-rule
 
    alert dns any any -> any any (msg:"bsize buffer range value"; dns.query; content:"google.com"; bsize:8<>20; sid:6; rev:1;)
 
@@ -371,15 +447,27 @@ Examples of dsize values:
 
    alert tcp any any -> any any (msg:"dsize exact size"; dsize:10; sid:1; rev:1;)
 
+.. container:: example-rule
+
    alert tcp any any -> any any (msg:"dsize less than value"; dsize:<10; sid:2; rev:1;)
+
+.. container:: example-rule
 
    alert tcp any any -> any any (msg:"dsize less than or equal value"; dsize:<=10; sid:3; rev:1;)
 
+.. container:: example-rule
+
    alert tcp any any -> any any (msg:"dsize greater than value"; dsize:>8; sid:4; rev:1;)
+
+.. container:: example-rule
 
    alert tcp any any -> any any (msg:"dsize greater than or equal value"; dsize:>=10; sid:5; rev:1;)
 
+.. container:: example-rule
+
    alert tcp any any -> any any (msg:"dsize range value"; dsize:8<>20; sid:6; rev:1;)
+
+.. container:: example-rule
 
    alert tcp any any -> any any (msg:"dsize not equal value"; dsize:!9; sid:7; rev:1;)
 
@@ -434,31 +522,48 @@ Format::
 | [bitmask]	 | Applies the AND operator on the bytes converted				|
 +----------------+------------------------------------------------------------------------------+
 
+When ``string`` is used, ``<num of bytes>`` may not exceed the maximum
+number of characters that fits in a 64-bit unsigned integer for the selected
+number type: 16 for ``hex``, 20 for ``dec`` and 23 for ``oct``. The limit
+applies to the count in the rule, not to the value in the packet: a rule
+asking for more characters fails to load, even if the packet data would
+have fit because of leading zeros or blanks.
 
-Example::
+
+.. container:: example-rule
 
   alert tcp any any -> any any \
 	 (msg:"Byte_Test Example - Num = Value"; \
-	 content:"|00 01 00 02|"; byte_test:2,=,0x01,0;)
+	 content:"\|00 01 00 02\|"; byte_test:2,=,0x01,0;)
+
+.. container:: example-rule
 
   alert tcp any any -> any any \
 	 (msg:"Byte_Test Example - Num = Value relative to content"; \
-	 content:"|00 01 00 02|"; byte_test:2,=,0x03,2,relative;)
+	 content:"\|00 01 00 02\|"; byte_test:2,=,0x03,2,relative;)
+
+.. container:: example-rule
 
   alert tcp any any -> any any \
-	 (msg:"Byte_Test Example - Num != Value"; content:"|00 01 00 02|"; \
+	 (msg:"Byte_Test Example - Num != Value"; content:"\|00 01 00 02\|"; \
 	 byte_test:2,!=,0x06,0;)
 
+.. container:: example-rule
+
   alert tcp any any -> any any \ 
-         (msg:"Byte_Test Example - Detect Large Values"; content:"|00 01 00 02|"; \
-         byte_test:2,>,1000,1,relative;)
+         (msg:"Byte_Test Example - Detect Large Values"; content:"\|00 01 00 02\|"; \
+         byte_test:2,>,1000,1,relative; sid:1;)
+
+.. container:: example-rule
 
   alert tcp any any -> any any \
 	 (msg:"Byte_Test Example - Lowest bit is set"; \
-	 content:"|00 01 00 02|"; byte_test:2,&,0x01,12,relative;)
+	 content:"\|00 01 00 02\|"; byte_test:2,&,0x01,12,relative;)
+
+.. container:: example-rule
 
   alert tcp any any -> any any (msg:"Byte_Test Example - Compare to String"; \
- 	 content:"foobar"; byte_test:4,=,1337,1,relative,string,dec;)
+ 	 content:"foobar"; byte_test:4,=,1337,1,relative,string,dec; sid:1;)
 
 
 byte_math
@@ -470,6 +575,8 @@ an existing variable or a specified value.
 When ``relative`` is included, there must be a previous ``content`` or ``pcre`` match.
 
 Note: if ``oper`` is ``/`` and the divisor is 0, there will never be a match on the ``byte_math`` keyword.
+
+Note: if ``oper`` is ``<<`` or ``>>`` and ``rvalue`` is 64 or greater, the result is 0.
 
 The result can be stored in a result variable and referenced by
 other rule options later in the rule.
@@ -521,21 +628,27 @@ Format::
 |                       | number of trailing zeros in the mask                                  |
 +-----------------------+-----------------------------------------------------------------------+
 
+The ``byte_math`` keyword limits ``<num of bytes>`` to 10 when ``string`` is
+used and to 4 otherwise; larger literal values are rejected at load. The
+per-base string limits of the other byte keywords do not apply here.
 
-Example::
+
+.. container:: example-rule
 
   alert tcp any any -> any any \
     (msg:"Testing bytemath_body"; \
-    content:"|00 04 93 F3|"; \
-    content:"|00 00 00 07|"; distance:4; within:4; \
+    content:"\|00 04 93 F3\|"; \
+    content:"\|00 00 00 07\|"; distance:4; within:4; \
     byte_math:bytes 4, offset 0, oper +, rvalue \
-    248, result var, relative;)
+    248, result var, relative; sid: 1;)
+
+.. container:: example-rule
 
   alert udp any any -> any any \
     (byte_extract: 1, 0, extracted_val, relative; \
     byte_math: bytes 1, offset 1, oper +, rvalue extracted_val, result var; \
     byte_test: 2, =, var, 13; \
-    msg:"Byte extract and byte math with byte test verification";)
+    msg:"Byte extract and byte math with byte test verification"; sid: 1;)
 
 
 byte_jump
@@ -588,21 +701,32 @@ Format::
 |			| converted bytes, then jump operation is performed			|
 +-----------------------+-----------------------------------------------------------------------+
 
+When ``string`` is used, ``<num of bytes>`` may not exceed the maximum
+number of characters that fits in a 64-bit unsigned integer for the selected
+number type: 16 for ``hex``, 20 for ``dec`` and 23 for ``oct``. The limit
+applies to the count in the rule, not to the value in the packet: a rule
+asking for more characters fails to load, even if the packet data would
+have fit because of leading zeros or blanks.
 
-Example::
+
+.. container:: example-rule
 
   alert tcp any any -> any any \
 	(msg:"Byte_Jump Example"; \
 	content:"Alice"; byte_jump:2,0; content:"Bob";)
 
+.. container:: example-rule
+
   alert tcp any any -> any any \
 	(msg:"Byte_Jump Multiple Jumps"; \
 	byte_jump:2,0; byte_jump:2,0,relative; content:"foobar"; distance:0; within:6;)
 
+.. container:: example-rule
+
   alert tcp any any -> any any \
 	(msg:"Byte_Jump From the End -8 Bytes"; \
 	byte_jump:0,0, from_end, post_offset -8; \
-	content:"|6c 33 33 74|"; distance:0 within:4;)
+	content:"\|6c 33 33 74\|"; distance:0 within:4;)
 
 
 byte_extract
@@ -643,6 +767,13 @@ Format::
 |                    | ; <align-value> may be 2 or 4                                            |
 +--------------------+--------------------------------------------------------------------------+
 
+When ``string`` is used, ``<num of bytes>`` may not exceed the maximum
+number of characters that fits in a 64-bit unsigned integer for the selected
+number type: 16 for ``hex``, 20 for ``dec`` and 23 for ``oct``. The limit
+applies to the count in the rule, not to the value in the packet: a rule
+asking for more characters fails to load, even if the packet data would
+have fit because of leading zeros or blanks.
+
 
 ==============	==================================
  Keyword	Modifier 
@@ -654,18 +785,24 @@ Format::
  isdataat	offset				
 ==============	==================================
 
-Example::
+.. container:: example-rule
 
   alert tcp any any -> any any \
 	 (msg:"Byte_Extract Example Using distance"; \
 	 content:"Alice"; byte_extract:2,0,size; content:"Bob"; distance:size; within:3; sid:1;)
+
+.. container:: example-rule
+  
   alert tcp any any -> any any \
 	 (msg:"Byte_Extract Example Using within"; \
-	 flow:established,to_server; content:"|00 FF|"; \
-	 byte_extract:1,0,len,relative; content:"|5c 00|"; distance:2; within:len; sid:2;)
+	 flow:established,to_server; content:"\|00 FF\|"; \
+	 byte_extract:1,0,len,relative; content:"\|5c 00\|"; distance:2; within:len; sid:2;)
+
+.. container:: example-rule
+
   alert tcp any any -> any any \
 	 (msg:"Byte_Extract Example Comparing Bytes"; \
-	 flow:established,to_server; content:"|00 FF|"; \
+	 flow:established,to_server; content:"\|00 FF\|"; \
 	 byte_extract:2,0,cmp_ver,relative; content:"FooBar"; distance:0; byte_test:2,=,cmp_ver,0; sid:3;)
 
 .. _keyword_entropy:
@@ -690,7 +827,7 @@ This results in the calculated entropy value being compared with
 
 Example::
 
-  entropy: 7.01
+  entropy: value 7.01
 
 A match occurs when the calculated entropy and specified entropy values agree.
 This is determined by calculating the entropy value and comparing it with the
@@ -698,7 +835,7 @@ value from the rule using the specified operator.
 
 Example::
 
-  entropy: <7.01
+  entropy: value <7.01
 
 Options have default values:
 - bytes is equal to the current content length
@@ -801,6 +938,9 @@ the reassembled stream.
 
 The checksums will be recalculated by Suricata and changed after the
 replace keyword is being used.
+
+.. note:: ``replace`` cannot be used in firewall mode,
+   even if only in Threat Detection rules.
 
 .. _pcre:
 
@@ -916,6 +1056,11 @@ With that syntax, the result of the extraction will appear like ::
   }
 
 A combination of the extraction scopes can be combined.
+
+.. note:: A ``flow:`` capture needs a flow to store into. Some packets are
+   inspected without one -- ICMPv4 error messages, for example, or a packet
+   that could not be given a flow because the flow memcap was reached. Those
+   packets can still alert, but their ``flow:`` captures are dropped.
 
 It is also possible to extract key/value pair in the ``pkt`` scope.
 One capture would be the key, the second the value. The notation is similar to the last ::

@@ -20,20 +20,22 @@ use crate::core::{STREAM_TOCLIENT, STREAM_TOSERVER};
 use crate::detect::uint::{
     detect_match_uint, detect_parse_array_uint_enum, detect_parse_uint_enum,
     detect_uint_match_at_index, DetectUintArrayData, DetectUintData, SCDetectU32Free,
-    SCDetectU32Parse, SCDetectU8Free,
+    SCDetectU32Parse, SCDetectU8Free, SCDetectU8Parse,
 };
 use crate::detect::{
-    helper_keyword_register_multi_buffer, helper_keyword_register_sticky_buffer,
+    helper_keyword_register_multi_buffer, helper_keyword_register_sticky_buffer, EnumString,
     SigTableElmtStickyBuffer, SIGMATCH_INFO_ENUM_UINT, SIGMATCH_INFO_MULTI_UINT,
     SIGMATCH_INFO_UINT32, SIGMATCH_INFO_UINT8,
 };
+use crate::jsonbuilder::JsonBuilder;
 use crate::ldap::types::*;
-use ldap_parser::ldap::{LdapMessage, ProtocolOp};
+use ldap_parser::ldap::{AuthenticationChoice, LdapMessage, ProtocolOp};
 use suricata_sys::sys::{
     DetectEngineCtx, DetectEngineThreadCtx, Flow, SCDetectBufferSetActiveList,
-    SCDetectHelperBufferMpmRegister, SCDetectHelperBufferRegister, SCDetectHelperKeywordRegister,
-    SCDetectHelperMultiBufferMpmRegister, SCDetectSignatureSetAppProto, SCSigMatchAppendSMToList,
-    SCSigTableAppLiteElmt, SigMatchCtx, Signature,
+    SCDetectHelperBufferMpmRegister, SCDetectHelperBufferProgressRegister,
+    SCDetectHelperKeywordJsonInfoRegister, SCDetectHelperKeywordRegister,
+    SCDetectHelperMultiBufferMpmRegister, SCDetectSignatureSetAppProto, SCJsonBuilder,
+    SCSigMatchAppendSMToList, SCSigTableAppLiteElmt, SigMatchCtx, Signature,
 };
 
 use std::ffi::CStr;
@@ -41,6 +43,12 @@ use std::os::raw::{c_int, c_void};
 
 static mut G_LDAP_REQUEST_OPERATION_KW_ID: u16 = 0;
 static mut G_LDAP_REQUEST_OPERATION_BUFFER_ID: c_int = 0;
+static mut G_LDAP_BIND_REQUEST_VERSION_KW_ID: u16 = 0;
+static mut G_LDAP_BIND_REQUEST_VERSION_BUFFER_ID: c_int = 0;
+static mut G_LDAP_BIND_REQUEST_AUTHENTICATION_KW_ID: u16 = 0;
+static mut G_LDAP_BIND_REQUEST_AUTHENTICATION_BUFFER_ID: c_int = 0;
+static mut G_LDAP_BIND_REQUEST_SASL_MECHANISM_BUFFER_ID: c_int = 0;
+static mut G_LDAP_BIND_REQUEST_SASL_CREDENTIALS_BUFFER_ID: c_int = 0;
 static mut G_LDAP_RESPONSES_OPERATION_KW_ID: u16 = 0;
 static mut G_LDAP_RESPONSES_OPERATION_BUFFER_ID: c_int = 0;
 static mut G_LDAP_RESPONSES_COUNT_KW_ID: u16 = 0;
@@ -108,6 +116,156 @@ unsafe extern "C" fn ldap_detect_request_free(_de: *mut DetectEngineCtx, ctx: *m
     // Just unbox...
     let ctx = cast_pointer!(ctx, DetectUintData<u8>);
     SCDetectU8Free(ctx);
+}
+
+unsafe extern "C" fn ldap_detect_bind_request_version_setup(
+    de: *mut DetectEngineCtx, s: *mut Signature, raw: *const libc::c_char,
+) -> c_int {
+    if SCDetectSignatureSetAppProto(s, ALPROTO_LDAP) != 0 {
+        return -1;
+    }
+    let ctx = SCDetectU8Parse(raw) as *mut c_void;
+    if ctx.is_null() {
+        return -1;
+    }
+    if SCSigMatchAppendSMToList(
+        de,
+        s,
+        G_LDAP_BIND_REQUEST_VERSION_KW_ID,
+        ctx as *mut SigMatchCtx,
+        G_LDAP_BIND_REQUEST_VERSION_BUFFER_ID,
+    )
+    .is_null()
+    {
+        ldap_detect_request_free(std::ptr::null_mut(), ctx);
+        return -1;
+    }
+    return 0;
+}
+
+unsafe extern "C" fn ldap_detect_bind_request_version_match(
+    _de: *mut DetectEngineThreadCtx, _f: *mut Flow, _flags: u8, _state: *mut c_void,
+    tx: *mut c_void, _sig: *const Signature, ctx: *const SigMatchCtx,
+) -> c_int {
+    let tx = cast_pointer!(tx, LdapTransaction);
+    let ctx = cast_pointer!(ctx, DetectUintData<u8>);
+    if let Some(request) = &tx.request {
+        if let ProtocolOp::BindRequest(req) = &request.protocol_op {
+            return detect_match_uint(ctx, req.version) as c_int;
+        }
+    }
+    return 0;
+}
+
+unsafe extern "C" fn ldap_detect_bind_request_authentication_setup(
+    de: *mut DetectEngineCtx, s: *mut Signature, raw: *const libc::c_char,
+) -> c_int {
+    if SCDetectSignatureSetAppProto(s, ALPROTO_LDAP) != 0 {
+        return -1;
+    }
+    let ctx = CStr::from_ptr(raw)
+        .to_str()
+        .ok()
+        .and_then(detect_parse_uint_enum::<u8, BindAuthenticationChoice>)
+        .map(Box::new)
+        .map(Box::into_raw)
+        .unwrap_or(std::ptr::null_mut()) as *mut c_void;
+    if ctx.is_null() {
+        return -1;
+    }
+    if SCSigMatchAppendSMToList(
+        de,
+        s,
+        G_LDAP_BIND_REQUEST_AUTHENTICATION_KW_ID,
+        ctx as *mut SigMatchCtx,
+        G_LDAP_BIND_REQUEST_AUTHENTICATION_BUFFER_ID,
+    )
+    .is_null()
+    {
+        ldap_detect_request_free(std::ptr::null_mut(), ctx);
+        return -1;
+    }
+    0
+}
+
+unsafe extern "C" fn ldap_detect_bind_request_authentication_match(
+    _de: *mut DetectEngineThreadCtx, _f: *mut Flow, _flags: u8, _state: *mut c_void,
+    tx: *mut c_void, _sig: *const Signature, ctx: *const SigMatchCtx,
+) -> c_int {
+    let tx = cast_pointer!(tx, LdapTransaction);
+    let ctx = cast_pointer!(ctx, DetectUintData<u8>);
+    if let Some(request) = &tx.request {
+        if let ProtocolOp::BindRequest(req) = &request.protocol_op {
+            let authentication = match &req.authentication {
+                AuthenticationChoice::Simple(_) => BindAuthenticationChoice::Simple as u8,
+                AuthenticationChoice::Sasl(_) => BindAuthenticationChoice::Sasl as u8,
+            };
+            return detect_match_uint(ctx, authentication) as c_int;
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn ldap_detect_bind_request_sasl_mechanism_setup(
+    de: *mut DetectEngineCtx, s: *mut Signature, _raw: *const libc::c_char,
+) -> c_int {
+    if SCDetectSignatureSetAppProto(s, ALPROTO_LDAP) != 0 {
+        return -1;
+    }
+    if SCDetectBufferSetActiveList(de, s, G_LDAP_BIND_REQUEST_SASL_MECHANISM_BUFFER_ID) < 0 {
+        return -1;
+    }
+    0
+}
+
+unsafe extern "C" fn ldap_detect_bind_request_sasl_credentials_setup(
+    de: *mut DetectEngineCtx, s: *mut Signature, _raw: *const libc::c_char,
+) -> c_int {
+    if SCDetectSignatureSetAppProto(s, ALPROTO_LDAP) != 0 {
+        return -1;
+    }
+    if SCDetectBufferSetActiveList(de, s, G_LDAP_BIND_REQUEST_SASL_CREDENTIALS_BUFFER_ID) < 0 {
+        return -1;
+    }
+    0
+}
+
+unsafe extern "C" fn ldap_detect_bind_request_sasl_mechanism_get_data(
+    tx: *const c_void, _flags: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+) -> bool {
+    let tx = cast_pointer!(tx, LdapTransaction);
+    *buffer = std::ptr::null();
+    *buffer_len = 0;
+    if let Some(request) = &tx.request {
+        if let ProtocolOp::BindRequest(req) = &request.protocol_op {
+            if let AuthenticationChoice::Sasl(sasl) = &req.authentication {
+                *buffer = sasl.mechanism.0.as_ptr();
+                *buffer_len = sasl.mechanism.0.len() as u32;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+unsafe extern "C" fn ldap_detect_bind_request_sasl_credentials_get_data(
+    tx: *const c_void, _flags: u8, buffer: *mut *const u8, buffer_len: *mut u32,
+) -> bool {
+    let tx = cast_pointer!(tx, LdapTransaction);
+    *buffer = std::ptr::null();
+    *buffer_len = 0;
+    if let Some(request) = &tx.request {
+        if let ProtocolOp::BindRequest(req) = &request.protocol_op {
+            if let AuthenticationChoice::Sasl(sasl) = &req.authentication {
+                if let Some(credentials) = &sasl.credentials {
+                    *buffer = credentials.as_ptr();
+                    *buffer_len = credentials.len() as u32;
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 unsafe extern "C" fn ldap_parse_protocol_resp_op(
@@ -492,8 +650,7 @@ unsafe extern "C" fn ldap_tx_get_resp_attribute_type(
     let tx = cast_pointer!(tx, LdapTransaction);
 
     let mut pos = 0_u32;
-    for i in 0..tx.responses.len() {
-        let response = &tx.responses[i];
+    for response in &tx.responses {
         match &response.protocol_op {
             ProtocolOp::SearchResultEntry(resp) => {
                 if local_id < pos + resp.attributes.len() as u32 {
@@ -511,27 +668,114 @@ unsafe extern "C" fn ldap_tx_get_resp_attribute_type(
     return false;
 }
 
+unsafe extern "C" fn ldap_operation_list_values(jsb: *mut SCJsonBuilder) {
+    let jsb = cast_pointer!(jsb, JsonBuilder);
+    let _ = ProtocolOpCode::list_values(jsb);
+}
+
+unsafe extern "C" fn ldap_result_code_list_values(jsb: *mut SCJsonBuilder) {
+    let jsb = cast_pointer!(jsb, JsonBuilder);
+    let _ = LdapResultCode::list_values(jsb);
+}
+
+unsafe extern "C" fn ldap_detect_bind_request_authentication_list_values(jsb: *mut SCJsonBuilder) {
+    let jsb = cast_pointer!(jsb, JsonBuilder);
+    let _ = BindAuthenticationChoice::list_values(jsb);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn SCDetectLdapRegister() {
     let kw = SCSigTableAppLiteElmt {
         name: b"ldap.request.operation\0".as_ptr() as *const libc::c_char,
         desc: b"match LDAP request operation\0".as_ptr() as *const libc::c_char,
-        url: b"/rules/ldap-keywords.html#ldap.request.operation\0".as_ptr() as *const libc::c_char,
+        url: b"/rules/ldap-keywords.html#ldap-request-operation\0".as_ptr() as *const libc::c_char,
         AppLayerTxMatch: Some(ldap_detect_request_operation_match),
         Setup: Some(ldap_detect_request_operation_setup),
         Free: Some(ldap_detect_request_free),
         flags: SIGMATCH_INFO_UINT8 | SIGMATCH_INFO_ENUM_UINT,
     };
     G_LDAP_REQUEST_OPERATION_KW_ID = SCDetectHelperKeywordRegister(&kw);
-    G_LDAP_REQUEST_OPERATION_BUFFER_ID = SCDetectHelperBufferRegister(
+    SCDetectHelperKeywordJsonInfoRegister(
+        G_LDAP_REQUEST_OPERATION_KW_ID,
+        Some(ldap_operation_list_values),
+    );
+
+    G_LDAP_REQUEST_OPERATION_BUFFER_ID = SCDetectHelperBufferProgressRegister(
         b"ldap.request.operation\0".as_ptr() as *const libc::c_char,
         ALPROTO_LDAP,
         STREAM_TOSERVER,
+        0,
+    );
+    let kw = SCSigTableAppLiteElmt {
+        name: b"ldap.bind_request.version\0".as_ptr() as *const libc::c_char,
+        desc: b"match LDAP BindRequest version\0".as_ptr() as *const libc::c_char,
+        url: b"/rules/ldap-keywords.html#ldap-bind-request-version\0".as_ptr()
+            as *const libc::c_char,
+        AppLayerTxMatch: Some(ldap_detect_bind_request_version_match),
+        Setup: Some(ldap_detect_bind_request_version_setup),
+        Free: Some(ldap_detect_request_free),
+        flags: SIGMATCH_INFO_UINT8,
+    };
+    G_LDAP_BIND_REQUEST_VERSION_KW_ID = SCDetectHelperKeywordRegister(&kw);
+    G_LDAP_BIND_REQUEST_VERSION_BUFFER_ID = SCDetectHelperBufferProgressRegister(
+        b"ldap.bind_request.version\0".as_ptr() as *const libc::c_char,
+        ALPROTO_LDAP,
+        STREAM_TOSERVER,
+        0,
+    );
+    let kw = SCSigTableAppLiteElmt {
+        name: b"ldap.bind_request.authentication\0".as_ptr() as *const libc::c_char,
+        desc: b"match LDAP BindRequest authentication choice\0".as_ptr() as *const libc::c_char,
+        url: b"/rules/ldap-keywords.html#ldap-bind-request-authentication\0".as_ptr()
+            as *const libc::c_char,
+        AppLayerTxMatch: Some(ldap_detect_bind_request_authentication_match),
+        Setup: Some(ldap_detect_bind_request_authentication_setup),
+        Free: Some(ldap_detect_request_free),
+        flags: SIGMATCH_INFO_UINT8 | SIGMATCH_INFO_ENUM_UINT,
+    };
+    G_LDAP_BIND_REQUEST_AUTHENTICATION_KW_ID = SCDetectHelperKeywordRegister(&kw);
+    G_LDAP_BIND_REQUEST_AUTHENTICATION_BUFFER_ID = SCDetectHelperBufferProgressRegister(
+        b"ldap.bind_request.authentication\0".as_ptr() as *const libc::c_char,
+        ALPROTO_LDAP,
+        STREAM_TOSERVER,
+        0,
+    );
+    let kw = SigTableElmtStickyBuffer {
+        name: String::from("ldap.bind_request.sasl.mechanism"),
+        desc: String::from("sticky buffer to match LDAP BindRequest SASL mechanism"),
+        url: String::from("/rules/ldap-keywords.html#ldap-bind-request-sasl-mechanism"),
+        setup: ldap_detect_bind_request_sasl_mechanism_setup,
+    };
+    helper_keyword_register_sticky_buffer(&kw);
+    SCDetectHelperKeywordJsonInfoRegister(
+        G_LDAP_BIND_REQUEST_AUTHENTICATION_KW_ID,
+        Some(ldap_detect_bind_request_authentication_list_values),
+    );
+    G_LDAP_BIND_REQUEST_SASL_MECHANISM_BUFFER_ID = SCDetectHelperBufferMpmRegister(
+        b"ldap.bind_request.sasl.mechanism\0".as_ptr() as *const libc::c_char,
+        b"LDAP BIND REQUEST SASL MECHANISM\0".as_ptr() as *const libc::c_char,
+        ALPROTO_LDAP,
+        STREAM_TOSERVER,
+        Some(ldap_detect_bind_request_sasl_mechanism_get_data),
+    );
+    let kw = SigTableElmtStickyBuffer {
+        name: String::from("ldap.bind_request.sasl.credentials"),
+        desc: String::from("sticky buffer to match LDAP BindRequest SASL credentials"),
+        url: String::from("/rules/ldap-keywords.html#ldap-bind-request-sasl-credentials"),
+        setup: ldap_detect_bind_request_sasl_credentials_setup,
+    };
+    helper_keyword_register_sticky_buffer(&kw);
+    G_LDAP_BIND_REQUEST_SASL_CREDENTIALS_BUFFER_ID = SCDetectHelperBufferMpmRegister(
+        b"ldap.bind_request.sasl.credentials\0".as_ptr() as *const libc::c_char,
+        b"LDAP BIND REQUEST SASL CREDENTIALS\0".as_ptr() as *const libc::c_char,
+        ALPROTO_LDAP,
+        STREAM_TOSERVER,
+        Some(ldap_detect_bind_request_sasl_credentials_get_data),
     );
     let kw = SCSigTableAppLiteElmt {
         name: b"ldap.responses.operation\0".as_ptr() as *const libc::c_char,
         desc: b"match LDAP responses operation\0".as_ptr() as *const libc::c_char,
-        url: b"/rules/ldap-keywords.html#ldap.responses.operation\0".as_ptr()
+        url: b"/rules/ldap-keywords.html#ldap-responses-operation\0".as_ptr()
             as *const libc::c_char,
         AppLayerTxMatch: Some(ldap_detect_responses_operation_match),
         Setup: Some(ldap_detect_responses_operation_setup),
@@ -539,30 +783,37 @@ pub unsafe extern "C" fn SCDetectLdapRegister() {
         flags: SIGMATCH_INFO_UINT8 | SIGMATCH_INFO_MULTI_UINT | SIGMATCH_INFO_ENUM_UINT,
     };
     G_LDAP_RESPONSES_OPERATION_KW_ID = SCDetectHelperKeywordRegister(&kw);
-    G_LDAP_RESPONSES_OPERATION_BUFFER_ID = SCDetectHelperBufferRegister(
+    SCDetectHelperKeywordJsonInfoRegister(
+        G_LDAP_RESPONSES_OPERATION_KW_ID,
+        Some(ldap_operation_list_values),
+    );
+
+    G_LDAP_RESPONSES_OPERATION_BUFFER_ID = SCDetectHelperBufferProgressRegister(
         b"ldap.responses.operation\0".as_ptr() as *const libc::c_char,
         ALPROTO_LDAP,
         STREAM_TOCLIENT,
+        0,
     );
     let kw = SCSigTableAppLiteElmt {
         name: b"ldap.responses.count\0".as_ptr() as *const libc::c_char,
         desc: b"match number of LDAP responses\0".as_ptr() as *const libc::c_char,
-        url: b"/rules/ldap-keywords.html#ldap.responses.count\0".as_ptr() as *const libc::c_char,
+        url: b"/rules/ldap-keywords.html#ldap-responses-count\0".as_ptr() as *const libc::c_char,
         AppLayerTxMatch: Some(ldap_detect_responses_count_match),
         Setup: Some(ldap_detect_responses_count_setup),
         Free: Some(ldap_detect_responses_count_free),
         flags: SIGMATCH_INFO_UINT32,
     };
     G_LDAP_RESPONSES_COUNT_KW_ID = SCDetectHelperKeywordRegister(&kw);
-    G_LDAP_RESPONSES_COUNT_BUFFER_ID = SCDetectHelperBufferRegister(
+    G_LDAP_RESPONSES_COUNT_BUFFER_ID = SCDetectHelperBufferProgressRegister(
         b"ldap.responses.count\0".as_ptr() as *const libc::c_char,
         ALPROTO_LDAP,
         STREAM_TOCLIENT,
+        0,
     );
     let kw = SigTableElmtStickyBuffer {
         name: String::from("ldap.request.dn"),
         desc: String::from("match request LDAPDN"),
-        url: String::from("/rules/ldap-keywords.html#ldap.request.dn"),
+        url: String::from("/rules/ldap-keywords.html#ldap-request-dn"),
         setup: ldap_detect_request_dn_setup,
     };
     let _g_ldap_request_dn_kw_id = helper_keyword_register_sticky_buffer(&kw);
@@ -576,7 +827,7 @@ pub unsafe extern "C" fn SCDetectLdapRegister() {
     let kw = SigTableElmtStickyBuffer {
         name: String::from("ldap.responses.dn"),
         desc: String::from("match responses LDAPDN"),
-        url: String::from("/rules/ldap-keywords.html#ldap.responses.dn"),
+        url: String::from("/rules/ldap-keywords.html#ldap-responses-dn"),
         setup: ldap_detect_responses_dn_setup,
     };
     let _g_ldap_responses_dn_kw_id = helper_keyword_register_multi_buffer(&kw);
@@ -590,7 +841,7 @@ pub unsafe extern "C" fn SCDetectLdapRegister() {
     let kw = SCSigTableAppLiteElmt {
         name: b"ldap.responses.result_code\0".as_ptr() as *const libc::c_char,
         desc: b"match LDAPResult code\0".as_ptr() as *const libc::c_char,
-        url: b"/rules/ldap-keywords.html#ldap.responses.result_code\0".as_ptr()
+        url: b"/rules/ldap-keywords.html#ldap-responses-result-code\0".as_ptr()
             as *const libc::c_char,
         AppLayerTxMatch: Some(ldap_detect_responses_result_code_match),
         Setup: Some(ldap_detect_responses_result_code_setup),
@@ -598,15 +849,21 @@ pub unsafe extern "C" fn SCDetectLdapRegister() {
         flags: SIGMATCH_INFO_UINT32 | SIGMATCH_INFO_MULTI_UINT | SIGMATCH_INFO_ENUM_UINT,
     };
     G_LDAP_RESPONSES_RESULT_CODE_KW_ID = SCDetectHelperKeywordRegister(&kw);
-    G_LDAP_RESPONSES_RESULT_CODE_BUFFER_ID = SCDetectHelperBufferRegister(
+    SCDetectHelperKeywordJsonInfoRegister(
+        G_LDAP_RESPONSES_RESULT_CODE_KW_ID,
+        Some(ldap_result_code_list_values),
+    );
+
+    G_LDAP_RESPONSES_RESULT_CODE_BUFFER_ID = SCDetectHelperBufferProgressRegister(
         b"ldap.responses.result_code\0".as_ptr() as *const libc::c_char,
         ALPROTO_LDAP,
         STREAM_TOCLIENT,
+        0,
     );
     let kw = SigTableElmtStickyBuffer {
         name: String::from("ldap.responses.message"),
         desc: String::from("match LDAPResult message for responses"),
-        url: String::from("/rules/ldap-keywords.html#ldap.responses.message"),
+        url: String::from("/rules/ldap-keywords.html#ldap-responses-message"),
         setup: ldap_detect_responses_msg_setup,
     };
     let _g_ldap_responses_dn_kw_id = helper_keyword_register_multi_buffer(&kw);
@@ -620,7 +877,7 @@ pub unsafe extern "C" fn SCDetectLdapRegister() {
     let kw = SigTableElmtStickyBuffer {
         name: String::from("ldap.request.attribute_type"),
         desc: String::from("match request LDAP attribute type"),
-        url: String::from("/rules/ldap-keywords.html#ldap.request.attribute_type"),
+        url: String::from("/rules/ldap-keywords.html#ldap-request-attribute-type"),
         setup: ldap_detect_request_attibute_type_setup,
     };
     let _g_ldap_request_attribute_type_kw_id = helper_keyword_register_multi_buffer(&kw);
@@ -634,7 +891,7 @@ pub unsafe extern "C" fn SCDetectLdapRegister() {
     let kw = SigTableElmtStickyBuffer {
         name: String::from("ldap.responses.attribute_type"),
         desc: String::from("match LDAP responses attribute type"),
-        url: String::from("/rules/ldap-keywords.html#ldap.responses.attribute_type"),
+        url: String::from("/rules/ldap-keywords.html#ldap-responses-attribute-type"),
         setup: ldap_detect_responses_attibute_type_setup,
     };
     let _g_ldap_responses_attribute_type_kw_id = helper_keyword_register_multi_buffer(&kw);

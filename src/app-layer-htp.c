@@ -36,42 +36,37 @@
 #include "suricata.h"
 #include "suricata-common.h"
 #include "conf.h"
-#include "decode.h"
 
-#include "util-print.h"
 #include "util-byte.h"
-
-#include "stream-tcp.h"
 
 #include "app-layer-protos.h"
 #include "app-layer-parser.h"
 
-#include "app-layer.h"
 #include "app-layer-detect-proto.h"
 #include "app-layer-frames.h"
 #include "app-layer-htp.h"
 #include "app-layer-htp-body.h"
 #include "app-layer-htp-file.h"
-#include "app-layer-htp-xff.h"
 #include "app-layer-htp-range.h"
 #include "app-layer-htp-mem.h"
 #include "app-layer-events.h"
 
 #include "util-debug.h"
+#include "util-file-decompression.h"
 #include "util-misc.h"
 
-#include "util-unittest.h"
-#include "util-unittest-helper.h"
-#include "flow-util.h"
 
-#include "detect-engine.h"
-#include "detect-engine-build.h"
 #include "detect-engine-state.h"
-#include "detect-parse.h"
 
 #include "util-memcmp.h"
 #include "util-random.h"
 #include "util-validate.h"
+#include "flow.h"
+#include "rust.h"
+#include "stream-tcp-reassemble.h"
+#include "util-enum.h"
+#include "util-radix4-tree.h"
+#include "util-radix6-tree.h"
 
 //#define PRINT
 
@@ -165,18 +160,12 @@ SCEnumCharMap http_decoder_event_table[] = {
             "CONTENT_LENGTH_EXTRA_DATA_END",
             HTP_LOG_CODE_CONTENT_LENGTH_EXTRA_DATA_END,
     },
-    {
-            "CONTENT_LENGTH_EXTRA_DATA_END",
-            HTP_LOG_CODE_CONTENT_LENGTH_EXTRA_DATA_END,
-    },
     { "SWITCHING_PROTO_WITH_CONTENT_LENGTH", HTP_LOG_CODE_SWITCHING_PROTO_WITH_CONTENT_LENGTH },
     { "DEFORMED_EOL", HTP_LOG_CODE_DEFORMED_EOL },
     { "PARSER_STATE_ERROR", HTP_LOG_CODE_PARSER_STATE_ERROR },
     { "MISSING_OUTBOUND_TRANSACTION_DATA", HTP_LOG_CODE_MISSING_OUTBOUND_TRANSACTION_DATA },
     { "MISSING_INBOUND_TRANSACTION_DATA", HTP_LOG_CODE_MISSING_INBOUND_TRANSACTION_DATA },
-    { "MISSING_INBOUND_TRANSACTION_DATA", HTP_LOG_CODE_MISSING_INBOUND_TRANSACTION_DATA },
     { "ZERO_LENGTH_DATA_CHUNKS", HTP_LOG_CODE_ZERO_LENGTH_DATA_CHUNKS },
-    { "REQUEST_LINE_UNKNOWN_METHOD", HTP_LOG_CODE_REQUEST_LINE_UNKNOWN_METHOD },
     { "REQUEST_LINE_UNKNOWN_METHOD", HTP_LOG_CODE_REQUEST_LINE_UNKNOWN_METHOD },
     { "REQUEST_LINE_UNKNOWN_METHOD_NO_PROTOCOL",
             HTP_LOG_CODE_REQUEST_LINE_UNKNOWN_METHOD_NO_PROTOCOL },
@@ -202,6 +191,7 @@ SCEnumCharMap http_decoder_event_table[] = {
 
     { "LZMA_MEMLIMIT_REACHED", HTP_LOG_CODE_LZMA_MEMLIMIT_REACHED },
     { "COMPRESSION_BOMB", HTP_LOG_CODE_COMPRESSION_BOMB },
+    { "COMPRESSION_BOMB_LIMIT_REACHED", HTP_LOG_CODE_COMPRESSION_BOMB_LIMIT_REACHED },
 
     { "REQUEST_TOO_MANY_HEADERS", HTP_LOG_CODE_REQUEST_TOO_MANY_HEADERS },
     { "RESPONSE_TOO_MANY_HEADERS", HTP_LOG_CODE_RESPONSE_TOO_MANY_HEADERS },
@@ -645,8 +635,7 @@ static uint32_t AppLayerHtpComputeChunkLength(uint64_t content_len_so_far, uint3
  */
 static void HTPHandleError(HtpState *s, const uint8_t dir)
 {
-    if (s == NULL || s->conn == NULL || s->htp_messages_count >= HTP_MAX_MESSAGES) {
-        // ignore further messages
+    if (s == NULL || s->conn == NULL) {
         return;
     }
 
@@ -668,12 +657,9 @@ static void HTPHandleError(HtpState *s, const uint8_t dir)
         htp_free_cstring(msg);
         htp_log_free(log);
         s->htp_messages_count++;
-        if (s->htp_messages_count >= HTP_MAX_MESSAGES) {
+        if (s->htp_messages_count == HTP_MAX_MESSAGES) {
             // only once per HtpState
             HTPSetEvent(s, NULL, dir, HTTP_DECODER_EVENT_TOO_MANY_WARNINGS);
-            // too noisy in fuzzing
-            // DEBUG_VALIDATE_BUG_ON("Too many libhtp messages");
-            break;
         }
         log = htp_conn_next_log(s->conn);
     }
@@ -750,7 +736,7 @@ static int Setup(Flow *f, HtpState *hstate)
 
     if (NULL == htp) {
 #ifdef DEBUG_VALIDATION
-        BUG_ON(htp == NULL);
+        BUG_ON(1);
 #endif
         /* should never happen if HTPConfigure is properly invoked */
         goto error;
@@ -899,7 +885,7 @@ static AppLayerResult HTPHandleResponseData(Flow *f, void *htp_state, AppLayerPa
                         dp = (uint16_t)htp_tx_request_port_number(tx);
                     }
                     consumed = (uint32_t)htp_connp_response_data_consumed(hstate->connp);
-                    if (bstr_cmp_c(htp_header_value(h), "h2c") == 0) {
+                    if (bstr_cmp_c_nocase(htp_header_value(h), "h2c")) {
                         if (AppLayerProtoDetectGetProtoName(ALPROTO_HTTP2) == NULL) {
                             // if HTTP2 is disabled, keep the HTP_STREAM_STATE_TUNNEL mode
                             break;
@@ -1270,7 +1256,11 @@ static int HtpResponseBodyHandle(HtpState *hstate, HtpTxUserData *htud, const ht
      * we check for htp_tx_response_line(tx) in case of junk
      * interpreted as body before response line
      */
-    if (!(htud->tcflags & HTP_FILENAME_SET)) {
+    if (!(htud->tcflags & HTP_RESP_BODY_SEEN)) {
+        // make sure we run this only once per tx
+        // so that we do not retry/refail to parse Content-Disposition header
+        // which may be expensive if we do it for every packet...
+        htud->tcflags |= HTP_RESP_BODY_SEEN;
         SCLogDebug("setting up file name");
 
         const uint8_t *filename = NULL;
@@ -1827,7 +1817,7 @@ static int HTPCallbackResponseComplete(const htp_connp_t *connp, htp_tx_t *tx)
         /* any 2XX status response implies that the connection will become
            a tunnel immediately after this packet (RFC 7230, 3.3.3). */
         if ((htp_tx_response_status_number(tx) >= 200) &&
-                (htp_tx_response_status_number(tx) < 300) && (hstate->transaction_cnt == 1)) {
+                (htp_tx_response_status_number(tx) < 300)) {
             uint16_t dp = 0;
             if (htp_tx_request_port_number(tx) != -1) {
                 dp = (uint16_t)htp_tx_request_port_number(tx);
@@ -2224,6 +2214,20 @@ static void HTPConfigParseParameters(HTPCfgRec *cfg_prec, SCConfNode *s, struct 
                 SCLogConfig("Setting HTTP LZMA decompression layers to %" PRIu32 "", (int)limit);
                 htp_config_set_lzma_layers(cfg_prec->cfg, limit);
             }
+        } else if (strcasecmp("compression-bomb-count", p->name) == 0) {
+            uint8_t limit = 0;
+            if (ParseSizeStringU8(p->val, &limit) < 0) {
+                FatalError("failed to parse 'compression-bomb-count' "
+                           "from conf file - %s.",
+                        p->val);
+            }
+            if (limit == 0) {
+                FatalError("'compression-bomb-count' "
+                           "from conf file cannot be 0.");
+            }
+            /* set default soft-limit with our new hard limit */
+            SCLogConfig("Setting HTTP compression bomb count limit to %" PRIu8, limit);
+            htp_config_set_max_nb_compression_bombs(cfg_prec->cfg, (size_t)limit);
         } else if (strcasecmp("compression-bomb-limit", p->name) == 0) {
             uint32_t limit = 0;
             if (ParseSizeStringU32(p->val, &limit) < 0) {
@@ -2327,17 +2331,19 @@ static void HTPConfigParseParameters(HTPCfgRec *cfg_prec, SCConfNode *s, struct 
                         exit(EXIT_FAILURE);
                     }
                 } else if (strcasecmp("compress-depth", pval->name) == 0) {
-                    if (ParseSizeStringU32(pval->val, &cfg_prec->swf_compress_depth) < 0) {
-                        SCLogError("Error parsing swf-decompression.compression-depth "
-                                   "from conf file - %s. Killing engine",
-                                p->val);
+                    if (ParseSizeStringU32(pval->val, &cfg_prec->swf_compress_depth) < 0 ||
+                            cfg_prec->swf_compress_depth > MAX_SWF_COMPRESS_DEPTH) {
+                        SCLogError("Invalid swf-decompression.compress-depth value %s: the "
+                                   "maximum is %u bytes. Killing engine",
+                                pval->val, MAX_SWF_COMPRESS_DEPTH);
                         exit(EXIT_FAILURE);
                     }
                 } else if (strcasecmp("decompress-depth", pval->name) == 0) {
-                    if (ParseSizeStringU32(pval->val, &cfg_prec->swf_decompress_depth) < 0) {
-                        SCLogError("Error parsing swf-decompression.decompression-depth "
-                                   "from conf file - %s. Killing engine",
-                                p->val);
+                    if (ParseSizeStringU32(pval->val, &cfg_prec->swf_decompress_depth) < 0 ||
+                            cfg_prec->swf_decompress_depth > MAX_SWF_DECOMPRESS_DEPTH) {
+                        SCLogError("Invalid swf-decompression.decompress-depth value %s: the "
+                                   "maximum is %u bytes. Killing engine",
+                                pval->val, MAX_SWF_DECOMPRESS_DEPTH);
                         exit(EXIT_FAILURE);
                     }
                 } else {
@@ -2504,7 +2510,7 @@ static AppLayerGetTxIterTuple HTPGetTxIterator(const uint8_t ipproto, const AppP
             AppLayerGetTxIterTuple tuple = {
                 .tx_ptr = tx,
                 .tx_id = tx_id,
-                .has_next = state->un.u64 < size,
+                .has_next = (tx_id + 1) < size,
             };
             return tuple;
         }
@@ -2685,6 +2691,15 @@ void RegisterHTPParsers(void)
 
 #ifdef UNITTESTS
 #include "detect-engine-alert.h"
+#include "app-layer-htp-xff.h"
+#include "counters.h"
+#include "detect-engine.h"
+#include "detect-engine-build.h"
+#include "detect-parse.h"
+#include "flow-util.h"
+#include "stream-tcp.h"
+#include "util-print.h"
+#include "util-unittest-helper.h"
 
 static HTPCfgRec cfglist_backup;
 
@@ -5721,7 +5736,6 @@ static void HTPParserRegisterTests(void)
     UtRegisterTest("HTPParserTest27", HTPParserTest27);
 
     HTPFileParserRegisterTests();
-    HTPXFFParserRegisterTests();
 }
 #endif /* UNITTESTS */
 

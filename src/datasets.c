@@ -1,4 +1,4 @@
-/* Copyright (C) 2017-2024 Open Information Security Foundation
+/* Copyright (C) 2017-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -34,7 +34,6 @@
 #include "datasets-reputation.h"
 #include "datasets-context-json.h"
 #include "util-conf.h"
-#include "util-mem.h"
 #include "util-thash.h"
 #include "util-print.h"
 #include "util-byte.h"
@@ -42,6 +41,7 @@
 #include "util-path.h"
 #include "util-debug.h"
 #include "util-validate.h"
+#include "util-landlock.h"
 
 SCMutex sets_lock = SCMUTEX_INITIALIZER;
 static Dataset *sets = NULL;
@@ -156,7 +156,7 @@ static int DatasetLoadIPv4(Dataset *set)
 int DatasetParseIpv6String(Dataset *set, const char *line, struct in6_addr *in6)
 {
     /* Checking IPv6 case */
-    char *got_colon = strchr(line, ':');
+    const char *got_colon = strchr(line, ':');
     if (got_colon) {
         uint32_t ip6addr[4];
         if (inet_pton(AF_INET6, line, in6) != 1) {
@@ -468,10 +468,11 @@ Dataset *DatasetGet(const char *name, enum DatasetTypes type, const char *save, 
 
     char cnf_name[128];
     snprintf(cnf_name, sizeof(cnf_name), "datasets.%s.hash", name);
+    const bool reset_memcap = strlen(set->load) > 0;
     switch (type) {
         case DATASET_TYPE_MD5:
             set->hash = THashInit(cnf_name, sizeof(Md5Type), Md5StrSet, Md5StrFree, Md5StrHash,
-                    Md5StrCompare, NULL, NULL, load != NULL ? 1 : 0, memcap, hashsize);
+                    Md5StrCompare, NULL, NULL, reset_memcap, memcap, hashsize);
             if (set->hash == NULL)
                 goto out_err;
             if (DatasetLoadMd5(set) < 0)
@@ -479,7 +480,7 @@ Dataset *DatasetGet(const char *name, enum DatasetTypes type, const char *save, 
             break;
         case DATASET_TYPE_STRING:
             set->hash = THashInit(cnf_name, sizeof(StringType), StringSet, StringFree, StringHash,
-                    StringCompare, NULL, StringGetLength, load != NULL ? 1 : 0, memcap, hashsize);
+                    StringCompare, NULL, StringGetLength, reset_memcap, memcap, hashsize);
             if (set->hash == NULL)
                 goto out_err;
             if (DatasetLoadString(set) < 0)
@@ -487,8 +488,7 @@ Dataset *DatasetGet(const char *name, enum DatasetTypes type, const char *save, 
             break;
         case DATASET_TYPE_SHA256:
             set->hash = THashInit(cnf_name, sizeof(Sha256Type), Sha256StrSet, Sha256StrFree,
-                    Sha256StrHash, Sha256StrCompare, NULL, NULL, load != NULL ? 1 : 0, memcap,
-                    hashsize);
+                    Sha256StrHash, Sha256StrCompare, NULL, NULL, reset_memcap, memcap, hashsize);
             if (set->hash == NULL)
                 goto out_err;
             if (DatasetLoadSha256(set) < 0)
@@ -496,7 +496,7 @@ Dataset *DatasetGet(const char *name, enum DatasetTypes type, const char *save, 
             break;
         case DATASET_TYPE_IPV4:
             set->hash = THashInit(cnf_name, sizeof(IPv4Type), IPv4Set, IPv4Free, IPv4Hash,
-                    IPv4Compare, NULL, NULL, load != NULL ? 1 : 0, memcap, hashsize);
+                    IPv4Compare, NULL, NULL, reset_memcap, memcap, hashsize);
             if (set->hash == NULL)
                 goto out_err;
             if (DatasetLoadIPv4(set) < 0)
@@ -504,7 +504,7 @@ Dataset *DatasetGet(const char *name, enum DatasetTypes type, const char *save, 
             break;
         case DATASET_TYPE_IPV6:
             set->hash = THashInit(cnf_name, sizeof(IPv6Type), IPv6Set, IPv6Free, IPv6Hash,
-                    IPv6Compare, NULL, NULL, load != NULL ? 1 : 0, memcap, hashsize);
+                    IPv6Compare, NULL, NULL, reset_memcap, memcap, hashsize);
             if (set->hash == NULL)
                 goto out_err;
             if (DatasetLoadIPv6(set) < 0)
@@ -533,11 +533,7 @@ static bool DatasetIsStatic(const char *save, const char *load)
     /* A set is static if it does not have any dynamic properties like
      * save and/or state defined but has load defined.
      * */
-    if ((load != NULL && strlen(load) > 0) &&
-            (save == NULL || strlen(save) == 0)) {
-        return true;
-    }
-    return false;
+    return (load != NULL && strlen(load) > 0) && (save == NULL || strlen(save) == 0);
 }
 
 void DatasetReload(void)
@@ -599,7 +595,7 @@ void DatasetPostReloadCleanup(void)
 void DatasetGetDefaultMemcap(uint64_t *memcap, uint32_t *hashsize)
 {
     const char *str = NULL;
-    if (SCConfGet("datasets.defaults.memcap", &str) == 1) {
+    if (SCConfGetNonNull("datasets.defaults.memcap", &str) == 1) {
         if (ParseSizeStringU64(str, memcap) < 0) {
             SCLogWarning("memcap value cannot be deduced: %s,"
                          " resetting to default",
@@ -609,7 +605,7 @@ void DatasetGetDefaultMemcap(uint64_t *memcap, uint32_t *hashsize)
     }
 
     *hashsize = (uint32_t)DATASETS_HASHSIZE_DEFAULT;
-    if (SCConfGet("datasets.defaults.hashsize", &str) == 1) {
+    if (SCConfGetNonNull("datasets.defaults.hashsize", &str) == 1) {
         if (ParseSizeStringU32(str, hashsize) < 0) {
             *hashsize = (uint32_t)DATASETS_HASHSIZE_DEFAULT;
             SCLogWarning("hashsize value cannot be deduced: %s,"
@@ -628,12 +624,12 @@ int DatasetsInit(void)
     DatasetGetDefaultMemcap(&default_memcap, &default_hashsize);
     if (datasets != NULL) {
         const char *str = NULL;
-        if (SCConfGet("datasets.limits.total-hashsizes", &str) == 1) {
+        if (SCConfGetNonNull("datasets.limits.total-hashsizes", &str) == 1) {
             if (ParseSizeStringU32(str, &dataset_max_total_hashsize) < 0) {
                 FatalError("failed to parse datasets.limits.total-hashsizes value: %s", str);
             }
         }
-        if (SCConfGet("datasets.limits.single-hashsize", &str) == 1) {
+        if (SCConfGetNonNull("datasets.limits.single-hashsize", &str) == 1) {
             if (ParseSizeStringU32(str, &dataset_max_one_hashsize) < 0) {
                 FatalError("failed to parse datasets.limits.single-hashsize value: %s", str);
             }
@@ -784,6 +780,9 @@ void DatasetsDestroy(void)
         set = next;
     }
     sets = NULL;
+    // these resets are useful for stateless fuzzing
+    dataset_used_hashsize = 0;
+    set_ids = 0;
     DatasetUnlock();
     SCLogDebug("destroying datasets done: %p", sets);
 }
@@ -847,6 +846,36 @@ static int IPv6AsAscii(const void *s, char *out, size_t out_size)
     strlcat(out, str, out_size);
     strlcat(out, "\n", out_size);
     return (int)strlen(out);
+}
+
+/**
+ * \brief Grant landlock write permission on YAML datasets state files
+ *
+ * Datasets defined in the YAML configuration are trusted to rewrite their
+ * state file, wherever it is. Rule defined datasets write in the data
+ * directory, which is a write directory.
+ *
+ * The rule can only be added on an existing file, so a missing state file is
+ * created empty first. Otherwise the file created by the first save could
+ * not be rewritten by the next ones.
+ *
+ * \param ruleset opaque landlock ruleset
+ */
+void DatasetsLandlockGrant(void *ruleset)
+{
+    DatasetLock();
+    for (Dataset *set = sets; set != NULL; set = set->next) {
+        if (set->from_yaml && strlen(set->save) > 0) {
+#ifdef HAVE_LINUX_LANDLOCK_H
+            /* create if missing, keep the content otherwise */
+            int fd = open(set->save, O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+            if (fd >= 0)
+                close(fd);
+#endif
+            SCLandlockGrantTruncateFile(ruleset, set->save);
+        }
+    }
+    DatasetUnlock();
 }
 
 void DatasetsSave(void)

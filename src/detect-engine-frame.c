@@ -277,8 +277,8 @@ static void BufferSetupUdp(DetectEngineThreadCtx *det_ctx, InspectionBuffer *buf
             AppLayerParserGetFrameNameById(p->flow->proto, p->flow->alproto, frame->type),
             frame->offset, frame->type, frame->len);
 
-    InspectionBufferSetupMulti(det_ctx, buffer, transforms, data, data_len);
     buffer->inspect_offset = 0;
+    InspectionBufferSetupMulti(det_ctx, buffer, transforms, data, data_len);
     buffer->flags = ci_flags;
 }
 
@@ -392,9 +392,9 @@ static bool BufferSetup(struct FrameStreamData *fsd, InspectionBuffer *buffer, c
     }
     // PrintRawDataFp(stdout, data, data_len);
     SCLogDebug("fsd->transforms %p", fsd->transforms);
+    buffer->inspect_offset = fo_inspect_offset;
     InspectionBufferSetupMulti(fsd->det_ctx, buffer, fsd->transforms, data, data_len);
     SCLogDebug("inspect_offset %" PRIu64, fo_inspect_offset);
-    buffer->inspect_offset = fo_inspect_offset;
     buffer->flags = ci_flags;
 
     if (frame->len >= 0 && so_input_re >= so_frame_re) {
@@ -476,7 +476,9 @@ static int FrameStreamDataInspectFunc(
     // PrintRawDataFp(stdout, data, data_len);
     // PrintRawDataFp(stdout, data, MIN(64, data_len));
 #endif
-    DEBUG_VALIDATE_BUG_ON(fsd->frame->len > 0 && (int64_t)data_len > fsd->frame->len);
+    // Only assert if the engine does not have transforms that may grow the buffer
+    DEBUG_VALIDATE_BUG_ON(fsd->frame->len > 0 && (int64_t)data_len > fsd->frame->len &&
+                          engine->sm_list == engine->sm_list_base);
 
     const bool match = DetectEngineContentInspection(det_ctx->de_ctx, det_ctx, s, engine->smd, p,
             p->flow, data, data_len, data_offset, buffer->flags,
@@ -503,7 +505,7 @@ static bool SetupStreamCallbackData(struct FrameStreamData *dst, const TcpSessio
     if (usable <= frame_offset)
         return false;
 
-    uint64_t want = frame->inspect_progress;
+    uint64_t want = frame->offset + frame->inspect_progress;
     if (frame->len == -1) {
         if (eof) {
             want = usable;

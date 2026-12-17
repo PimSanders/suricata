@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2025 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -28,7 +28,6 @@
 #include "suricata-common.h"
 
 #include "app-layer-ftp.h"
-#include "app-layer.h"
 #include "app-layer-parser.h"
 #include "app-layer-expectation.h"
 #include "app-layer-detect-proto.h"
@@ -36,9 +35,16 @@
 
 #include "rust.h"
 
-#include "util-misc.h"
 #include "util-mpm.h"
+#include "util-memcmp.h"
 #include "util-validate.h"
+#include "app-layer-protos.h"
+#include "flow-storage.h"
+#include "flow.h"
+#include "util-debug.h"
+#include "util-error.h"
+#include "util-prefilter.h"
+#include "util-streaming-buffer.h"
 
 typedef struct FTPThreadCtx_ {
     MpmThreadCtx *ftp_mpm_thread_ctx;
@@ -49,9 +55,15 @@ typedef struct FTPThreadCtx_ {
 
 static MpmCtx *ftp_mpm_ctx = NULL;
 
-uint64_t ftp_config_memcap = 0;
+uint64_t ftp_config_memcap = 64 * 1024 * 1024;
 uint32_t ftp_config_maxtx = 1024;
 uint32_t ftp_max_line_len = 4096;
+
+/* Preliminary (1xx) responses kept per transaction. A preliminary response
+ * keeps the transaction open, so without a limit a server can grow the
+ * transaction's response list until the flow ends or reaches the stream
+ * reassembly depth. */
+static uint32_t ftp_max_preliminary_responses = 16;
 
 SC_ATOMIC_DECLARE(uint64_t, ftp_memuse);
 SC_ATOMIC_DECLARE(uint64_t, ftp_memcap);
@@ -60,7 +72,8 @@ static FTPTransaction *FTPGetOldestTx(const FtpState *, FTPTransaction *);
 
 static void FTPParseMemcap(void)
 {
-    SCFTPGetConfigValues(&ftp_config_memcap, &ftp_config_maxtx, &ftp_max_line_len);
+    SCFTPGetConfigValues(&ftp_config_memcap, &ftp_config_maxtx, &ftp_max_line_len,
+            &ftp_max_preliminary_responses);
 
     SC_ATOMIC_INIT(ftp_memuse);
     SC_ATOMIC_INIT(ftp_memcap);
@@ -132,7 +145,8 @@ static void *FTPCalloc(size_t n, size_t size)
 
 static void *FTPRealloc(void *ptr, size_t orig_size, size_t size)
 {
-    if (FTPCheckMemcap((uint32_t)(size - orig_size)) == 0) {
+    /* a smaller size needs no memcap check, and size - orig_size would wrap */
+    if (size > orig_size && FTPCheckMemcap(size - orig_size) == 0) {
         sc_errno = SC_ELIMIT;
         return NULL;
     }
@@ -197,7 +211,7 @@ static void *FTPLocalStorageAlloc(void)
     if (unlikely(td->ftp_mpm_thread_ctx == NULL)) {
         exit(EXIT_FAILURE);
     }
-    MpmInitThreadCtx(td->ftp_mpm_thread_ctx, FTP_MPM);
+    MpmInitThreadCtx(td->ftp_mpm_thread_ctx, ftp_mpm_ctx, FTP_MPM);
     return td;
 }
 
@@ -223,7 +237,17 @@ static FTPTransaction *FTPTransactionCreate(FtpState *state)
     SCEnter();
     FTPTransaction *firsttx = TAILQ_FIRST(&state->tx_list);
     if (firsttx && state->tx_cnt - firsttx->tx_id > ftp_config_maxtx) {
-        // FTP does not set events yet...
+        FTPTransaction *tx_old;
+        TAILQ_FOREACH (tx_old, &state->tx_list, next) {
+            if (!tx_old->done) {
+                tx_old->done = true;
+                tx_old->tx_data.updated_ts = true;
+                tx_old->tx_data.updated_tc = true;
+                SCAppLayerDecoderEventsSetEventRaw(
+                        &tx_old->tx_data.events, FtpEventTooManyTransactions);
+                break;
+            }
+        }
         return NULL;
     }
     FTPTransaction *tx = FTPCalloc(1, sizeof(*tx));
@@ -271,43 +295,52 @@ static AppLayerResult FTPGetLineForDirection(
 {
     SCEnter();
 
-    /* we have run out of input */
-    if (input->len <= 0)
-        return APP_LAYER_ERROR;
+    /* the caller reuses one FtpLineState for every line in a slice */
+    line->truncated = false;
 
-    uint8_t *lf_idx = memchr(input->buf + input->consumed, 0x0a, input->len);
+    while (input->len > 0) {
+        const uint8_t *lf_idx = memchr(input->buf + input->consumed, 0x0a, input->len);
 
-    if (lf_idx == NULL) {
-        if (!(*current_line_truncated) && (uint32_t)input->len >= ftp_max_line_len) {
-            *current_line_truncated = true;
-            line->buf = input->buf;
-            line->len = ftp_max_line_len;
-            line->delim_len = 0;
-            input->len = 0;
-            SCReturnStruct(APP_LAYER_OK);
+        if (lf_idx == NULL) {
+            if (!(*current_line_truncated) && (uint32_t)input->len >= ftp_max_line_len) {
+                *current_line_truncated = true;
+                line->truncated = true;
+                line->buf = input->buf + input->consumed;
+                line->len = ftp_max_line_len;
+                line->delim_len = 0;
+                /* No caller reads consumed after this; advance it so the cursor
+                 * still describes the slice it was handed. */
+                input->consumed += input->len;
+                input->len = 0;
+                SCReturnStruct(APP_LAYER_OK);
+            }
+            SCReturnStruct(APP_LAYER_INCOMPLETE(input->consumed, input->len + 1));
         }
-        SCReturnStruct(APP_LAYER_INCOMPLETE(input->consumed, input->len + 1));
-    } else if (*current_line_truncated) {
-        // Whatever came in with first LF should also get discarded
-        *current_line_truncated = false;
-        line->len = 0;
-        line->delim_len = 0;
-        input->len = 0;
-        SCReturnStruct(APP_LAYER_ERROR);
-    } else {
+
+        const uint32_t o_consumed = input->consumed;
+        input->consumed = (uint32_t)(lf_idx - input->buf + 1);
+        const uint32_t line_len = (uint32_t)(input->consumed - o_consumed);
+        input->len -= (int32_t)line_len;
+        DEBUG_VALIDATE_BUG_ON((input->consumed + input->len) != input->orig_len);
+
+        if (*current_line_truncated) {
+            /* The tail of an over-long line ends at this LF. Discard just that
+             * tail -- anything after the LF is a line of its own and still has
+             * to be parsed. */
+            *current_line_truncated = false;
+            continue;
+        }
+
+        line->buf = input->buf + o_consumed;
+        line->len = line_len;
         // There could be one chunk of command data that has LF but post the line limit
         // e.g. input_len = 5077
         //      lf_idx = 5010
         //      max_line_len = 4096
-        uint32_t o_consumed = input->consumed;
-        input->consumed = (uint32_t)(lf_idx - input->buf + 1);
-        line->len = input->consumed - o_consumed;
-        input->len -= line->len;
-        line->lf_found = true;
-        DEBUG_VALIDATE_BUG_ON((input->consumed + input->len) != input->orig_len);
-        line->buf = input->buf + o_consumed;
         if (line->len >= ftp_max_line_len) {
-            *current_line_truncated = true;
+            /* This LF ends the line, so nothing carries into the next slice;
+             * the line is simply reported clipped to the limit. */
+            line->truncated = true;
             line->len = ftp_max_line_len;
             SCReturnStruct(APP_LAYER_OK);
         }
@@ -320,6 +353,9 @@ static AppLayerResult FTPGetLineForDirection(
         }
         SCReturnStruct(APP_LAYER_OK);
     }
+
+    /* we have run out of input */
+    return APP_LAYER_ERROR;
 }
 
 /**
@@ -381,26 +417,27 @@ static void FtpTransferCmdFree(void *data)
 
 static uint32_t CopyCommandLine(uint8_t **dest, FtpLineState *line)
 {
-    if (likely(line->len)) {
-        uint8_t *where = FTPCalloc(line->len + 1, sizeof(char));
-        if (unlikely(where == NULL)) {
-            return 0;
-        }
-        memcpy(where, line->buf, line->len);
-
-        /* Remove trailing newlines/carriage returns */
-        while (line->len && isspace((unsigned char)where[line->len - 1])) {
-            line->len--;
-        }
-
-        where[line->len] = '\0';
-        *dest = where;
+    /* Strip trailing whitespace before allocating, so the length accounted by
+     * FTPCalloc matches the length the caller later hands to FTPFree. */
+    while (line->len && isspace((unsigned char)line->buf[line->len - 1])) {
+        line->len--;
     }
-    /* either 0 or actual */
-    return line->len ? line->len + 1 : 0;
+
+    if (unlikely(line->len == 0)) {
+        return 0;
+    }
+
+    uint8_t *where = FTPCalloc(line->len + 1, sizeof(char));
+    if (unlikely(where == NULL)) {
+        return 0;
+    }
+    memcpy(where, line->buf, line->len);
+    where[line->len] = '\0';
+    *dest = where;
+
+    return line->len + 1;
 }
 
-#include "util-print.h"
 
 /**
  * \brief This function is called to retrieve a ftp request
@@ -430,7 +467,7 @@ static AppLayerResult FTPParseRequest(Flow *f, void *ftp_state, AppLayerParserSt
     }
 
     FtpInput ftpi = { .buf = input, .len = input_len, .orig_len = input_len, .consumed = 0 };
-    FtpLineState line = { .buf = NULL, .len = 0, .delim_len = 0, .lf_found = false };
+    FtpLineState line = { .buf = NULL, .len = 0, .delim_len = 0, .truncated = false };
 
     uint8_t direction = STREAM_TOSERVER;
     AppLayerResult res;
@@ -457,11 +494,7 @@ static AppLayerResult FTPParseRequest(Flow *f, void *ftp_state, AppLayerParserSt
 
         tx->command_descriptor = cmd_descriptor;
         tx->request_length = CopyCommandLine(&tx->request, &line);
-        tx->request_truncated = state->current_line_truncated_ts;
-
-        if (line.lf_found) {
-            state->current_line_truncated_ts = false;
-        }
+        tx->request_truncated = line.truncated;
         if (tx->request_truncated) {
             SCAppLayerDecoderEventsSetEventRaw(&tx->tx_data.events, FtpEventRequestCommandTooLong);
         }
@@ -471,10 +504,17 @@ static AppLayerResult FTPParseRequest(Flow *f, void *ftp_state, AppLayerParserSt
          * For ftp active mode, data connection direction is opposite to
          * control direction.
          */
-        if ((state->active && state->command == FTP_COMMAND_STOR) ||
-                (!state->active && state->command == FTP_COMMAND_RETR)) {
+        if ((state->active &&
+                    (state->command == FTP_COMMAND_STOR || state->command == FTP_COMMAND_APPE ||
+                            state->command == FTP_COMMAND_STOU)) ||
+                (!state->active &&
+                        (state->command == FTP_COMMAND_RETR || state->command == FTP_COMMAND_NLST ||
+                                state->command == FTP_COMMAND_LIST ||
+                                state->command == FTP_COMMAND_MLSD))) {
             direction = STREAM_TOCLIENT;
         }
+
+        bool has_file = false;
 
         switch (state->command) {
             case FTP_COMMAND_EPRT:
@@ -500,24 +540,48 @@ static AppLayerResult FTPParseRequest(Flow *f, void *ftp_state, AppLayerParserSt
                 break;
             case FTP_COMMAND_RETR:
                 // fallthrough
-            case FTP_COMMAND_STOR: {
-                /* Ensure that there is a negotiated dyn port and a file
-                 * name -- need more than 5 chars: cmd [4], space, <filename>
+            case FTP_COMMAND_STOR:
+                // fallthrough
+            case FTP_COMMAND_APPE:
+                /* Ensure that there is a file name
+                 * -- need more than 5 chars: cmd [4], space, <filename>
                  */
-                if (state->dyn_port == 0 || line.len < 6) {
-                    SCReturnStruct(APP_LAYER_ERROR);
+                if (line.len < 6) {
+                    SCAppLayerDecoderEventsSetEventRaw(
+                            &tx->tx_data.events, FtpEventFileWithoutName);
+                    break;
                 }
+                has_file = true;
+                /* fallthrough */
+            case FTP_COMMAND_STOU:
+                if (line.len >= 6) {
+                    has_file = true;
+                }
+                /* fallthrough */
+            case FTP_COMMAND_NLST:
+            case FTP_COMMAND_LIST:
+            case FTP_COMMAND_MLSD: {
+                /* Ensure a port has been negotiated. */
+                if (state->dyn_port == 0) {
+                    SCAppLayerDecoderEventsSetEventRaw(&tx->tx_data.events, FtpEventFileBeforePort);
+                    break;
+                }
+
                 FtpTransferCmd *data = SCFTPTransferCmdNew();
                 if (data == NULL)
                     SCReturnStruct(APP_LAYER_ERROR);
                 FTPIncrMemuse((uint64_t)(sizeof *data));
+                data->cmd = state->command;
+                data->flow_id = FlowGetId(f);
+                data->direction = direction;
                 data->data_free = FtpTransferCmdFree;
 
                 /*
                  * Min size has been checked in FTPParseRequestCommand
                  * SC_FILENAME_MAX includes the null
                  */
-                uint32_t file_name_len = MIN(SC_FILENAME_MAX - 1, line.len - 5);
+                if (has_file) {
+                    uint32_t file_name_len = MIN(SC_FILENAME_MAX - 1, line.len - 5);
 #if SC_FILENAME_MAX > UINT16_MAX
 #error SC_FILENAME_MAX is greater than UINT16_MAX
 #endif
@@ -529,33 +593,40 @@ static AppLayerResult FTPParseRequest(Flow *f, void *ftp_state, AppLayerParserSt
                     data->file_name[file_name_len] = 0;
                     data->file_len = (uint16_t)file_name_len;
                     memcpy(data->file_name, line.buf + 5, file_name_len);
-                    data->cmd = state->command;
-                    data->flow_id = FlowGetId(f);
-                    data->direction = direction;
-                    int ret = AppLayerExpectationCreate(f, direction,
-                                            0, state->dyn_port, ALPROTO_FTPDATA, data);
-                    if (ret == -1) {
+                } else if (state->command == FTP_COMMAND_STOU) {
+                    const char default_file_name[] = "<stou>";
+                    uint32_t file_name_len = sizeof(default_file_name);
+                    data->file_name = FTPCalloc(file_name_len, sizeof(char));
+                    if (data->file_name == NULL) {
                         FtpTransferCmdFree(data);
-                        SCLogDebug("No expectation created.");
                         SCReturnStruct(APP_LAYER_ERROR);
-                    } else {
-                        SCLogDebug("Expectation created [direction: %s, dynamic port %"PRIu16"].",
-                            state->active ? "to server" : "to client",
-                            state->dyn_port);
                     }
+                    data->file_name[file_name_len - 1] = 0;
+                    data->file_len = (uint16_t)file_name_len - 1;
+                    memcpy(data->file_name, default_file_name, file_name_len);
+                }
+                int ret = AppLayerExpectationCreate(
+                        f, direction, 0, state->dyn_port, ALPROTO_FTPDATA, data);
+                if (ret == -1) {
+                    FtpTransferCmdFree(data);
+                    SCLogDebug("No expectation created.");
+                    SCReturnStruct(APP_LAYER_ERROR);
+                } else {
+                    SCLogDebug("Expectation created [direction: %s, dynamic port %" PRIu16 "].",
+                            state->active ? "to server" : "to client", state->dyn_port);
+                }
 
-                    /* reset the dyn port to avoid duplicate */
-                    state->dyn_port = 0;
-                    /* reset active/passive indicator */
-                    state->active = false;
-            } break;
+                /* reset the dyn port to avoid duplicate */
+                state->dyn_port = 0;
+                /* reset active/passive indicator */
+                state->active = false;
+
+                break;
+            }
             default:
                 break;
         }
-        if (line.len >= ftp_max_line_len) {
-            ftpi.consumed = ftpi.len + 1;
-            break;
-        }
+        SCAppLayerParserTriggerRawStreamInspection(f, STREAM_TOSERVER);
     }
 
     SCReturnStruct(APP_LAYER_OK);
@@ -626,7 +697,7 @@ static AppLayerResult FTPParseResponse(Flow *f, void *ftp_state, AppLayerParserS
         SCReturnStruct(APP_LAYER_OK);
     }
     FtpInput ftpi = { .buf = input, .len = input_len, .orig_len = input_len, .consumed = 0 };
-    FtpLineState line = { .buf = NULL, .len = 0, .delim_len = 0, .lf_found = false };
+    FtpLineState line = { .buf = NULL, .len = 0, .delim_len = 0, .truncated = false };
 
     FTPTransaction *lasttx = TAILQ_FIRST(&state->tx_list);
     AppLayerResult res;
@@ -640,6 +711,10 @@ static AppLayerResult FTPParseResponse(Flow *f, void *ftp_state, AppLayerParserS
         FTPTransaction *tx = FTPGetOldestTx(state, lasttx);
         if (tx == NULL) {
             tx = FTPTransactionCreate(state);
+            if (tx != NULL) {
+                /* This is a TC only transaction, skip TS inspection. */
+                tx->tx_data.flags |= APP_LAYER_TX_SKIP_INSPECT_TS;
+            }
         }
         if (unlikely(tx == NULL)) {
             SCReturnStruct(APP_LAYER_ERROR);
@@ -652,6 +727,8 @@ static AppLayerResult FTPParseResponse(Flow *f, void *ftp_state, AppLayerParserS
         }
 
         state->curr_tx = tx;
+
+        const bool ppr = FTPIsPPR(line.buf, line.len);
         uint16_t dyn_port;
         switch (state->command) {
             case FTP_COMMAND_AUTH_TLS:
@@ -699,20 +776,32 @@ static AppLayerResult FTPParseResponse(Flow *f, void *ftp_state, AppLayerParserS
                 break;
         }
 
-        if (likely(line.len)) {
+        if (ppr && unlikely(tx->preliminary_response_cnt >= ftp_max_preliminary_responses)) {
+            if (!AppLayerDecoderEventsIsEventSet(
+                        tx->tx_data.events, FtpEventTooManyPreliminaryResponses)) {
+                SCAppLayerDecoderEventsSetEventRaw(
+                        &tx->tx_data.events, FtpEventTooManyPreliminaryResponses);
+            }
+            /* the line is dropped, but its truncation is still reported */
+            if (line.truncated && !AppLayerDecoderEventsIsEventSet(
+                                          tx->tx_data.events, FtpEventResponseCommandTooLong)) {
+                SCAppLayerDecoderEventsSetEventRaw(
+                        &tx->tx_data.events, FtpEventResponseCommandTooLong);
+            }
+        } else if (likely(line.len)) {
             FTPResponseLine *response = SCFTPParseResponseLine((const char *)line.buf, line.len);
             if (likely(response)) {
                 FTPResponseWrapper *wrapper = FTPResponseWrapperAlloc(response);
                 if (likely(wrapper)) {
-                    response->truncated = state->current_line_truncated_tc;
+                    response->truncated = line.truncated;
                     if (response->truncated) {
                         SCAppLayerDecoderEventsSetEventRaw(
                                 &tx->tx_data.events, FtpEventResponseCommandTooLong);
                     }
-                    if (line.lf_found) {
-                        state->current_line_truncated_tc = false;
-                    }
                     TAILQ_INSERT_TAIL(&tx->response_list, wrapper, next);
+                    if (ppr) {
+                        tx->preliminary_response_cnt++;
+                    }
                 } else {
                     SCFTPFreeResponseLine(response);
                 }
@@ -722,16 +811,12 @@ static AppLayerResult FTPParseResponse(Flow *f, void *ftp_state, AppLayerParserS
         }
 
         /* Handle preliminary replies -- keep tx open */
-        if (FTPIsPPR(line.buf, line.len)) {
+        if (ppr) {
             continue;
         }
     tx_complete:
         tx->done = true;
-
-        if (line.len >= ftp_max_line_len) {
-            ftpi.consumed = ftpi.len + 1;
-            break;
-        }
+        SCAppLayerParserTriggerRawStreamInspection(f, STREAM_TOCLIENT);
     }
 
     SCReturnStruct(APP_LAYER_OK);
@@ -909,6 +994,10 @@ static AppProto FTPUserProbingParser(
         // POP traffic begins by same "USER" pattern as FTP
         return ALPROTO_FAILED;
     }
+    if (f->alproto_tc == ALPROTO_IMAP) {
+        // USER may be used as an IMAP tag
+        return ALPROTO_FAILED;
+    }
     return ALPROTO_FTP;
 }
 
@@ -967,10 +1056,6 @@ static int FTPRegisterPatternsForProtocolDetection(void)
     }
 
     if (SCAppLayerProtoDetectPMRegisterPatternCI(
-                IPPROTO_TCP, ALPROTO_FTP, "PASS ", 5, 0, STREAM_TOSERVER) < 0) {
-        return -1;
-    }
-    if (SCAppLayerProtoDetectPMRegisterPatternCI(
                 IPPROTO_TCP, ALPROTO_FTP, "PORT ", 5, 0, STREAM_TOSERVER) < 0) {
         return -1;
     }
@@ -1021,9 +1106,9 @@ static AppLayerResult FTPDataParse(Flow *f, FtpDataState *ftpdata_state,
             (direction & STREAM_TOSERVER) ? "toserver" : "toclient", eof ? "true" : "false");
 
     SCLogDebug("FTP-DATA flags %04x dir %d", flags, direction);
-    if (input_len && ftpdata_state->files == NULL) {
+    if (!ftpdata_state->initialized && input_len) {
         FtpTransferCmd *data =
-                (FtpTransferCmd *)FlowGetStorageById(f, AppLayerExpectationGetFlowId());
+                (FtpTransferCmd *)SCFlowGetStorageById(f, AppLayerExpectationGetFlowId());
         if (data == NULL) {
             SCReturnStruct(APP_LAYER_ERROR);
         }
@@ -1038,16 +1123,18 @@ static AppLayerResult FTPDataParse(Flow *f, FtpDataState *ftpdata_state,
             SCReturnStruct(APP_LAYER_OK);
         }
 
-        ftpdata_state->files = FileContainerAlloc();
-        if (ftpdata_state->files == NULL) {
-            FlowFreeStorageById(f, AppLayerExpectationGetFlowId());
-            SCReturnStruct(APP_LAYER_ERROR);
-        }
+        if (data->file_name) {
+            ftpdata_state->files = FileContainerAlloc();
+            if (ftpdata_state->files == NULL) {
+                SCFlowFreeStorageById(f, AppLayerExpectationGetFlowId());
+                SCReturnStruct(APP_LAYER_ERROR);
+            }
 
-        ftpdata_state->file_name = data->file_name;
-        ftpdata_state->file_len = data->file_len;
-        data->file_name = NULL;
-        data->file_len = 0;
+            ftpdata_state->file_name = data->file_name;
+            ftpdata_state->file_len = data->file_len;
+            data->file_name = NULL;
+            data->file_len = 0;
+        }
         f->parent_id = data->flow_id;
         ftpdata_state->command = data->cmd;
         switch (data->cmd) {
@@ -1056,32 +1143,55 @@ static AppLayerResult FTPDataParse(Flow *f, FtpDataState *ftpdata_state,
                 SCLogDebug("STOR data to %s",
                         (ftpdata_state->direction & STREAM_TOSERVER) ? "toserver" : "toclient");
                 break;
+            case FTP_COMMAND_APPE:
+                ftpdata_state->direction = data->direction;
+                SCLogDebug("APPE data to %s",
+                        (ftpdata_state->direction & STREAM_TOSERVER) ? "toserver" : "toclient");
+                break;
+            case FTP_COMMAND_STOU:
+                ftpdata_state->direction = data->direction;
+                SCLogDebug("STOU data to %s",
+                        (ftpdata_state->direction & STREAM_TOSERVER) ? "toserver" : "toclient");
+                break;
             case FTP_COMMAND_RETR:
                 ftpdata_state->direction = data->direction;
                 SCLogDebug("RETR data to %s",
+                        (ftpdata_state->direction & STREAM_TOSERVER) ? "toserver" : "toclient");
+                break;
+            case FTP_COMMAND_NLST:
+                ftpdata_state->direction = data->direction;
+                SCLogDebug("NLST data to %s",
+                        (ftpdata_state->direction & STREAM_TOSERVER) ? "toserver" : "toclient");
+                break;
+            case FTP_COMMAND_LIST:
+                ftpdata_state->direction = data->direction;
+                SCLogDebug("LIST data to %s",
+                        (ftpdata_state->direction & STREAM_TOSERVER) ? "toserver" : "toclient");
+                break;
+            case FTP_COMMAND_MLSD:
+                ftpdata_state->direction = data->direction;
+                SCLogDebug("MLSD data to %s",
                         (ftpdata_state->direction & STREAM_TOSERVER) ? "toserver" : "toclient");
                 break;
             default:
                 break;
         }
 
-        /* open with fixed track_id 0 as we can have just one
-         * file per ftp-data flow. */
-        if (FileOpenFileWithId(ftpdata_state->files, &sbcfg,
-                         0ULL, (uint8_t *) ftpdata_state->file_name,
-                         ftpdata_state->file_len,
-                         input, input_len, flags) != 0) {
-            SCLogDebug("Can't open file");
-            ret = -1;
+        if (ftpdata_state->file_name) {
+            /* open with fixed track_id 0 as we can have just one
+             * file per ftp-data flow. */
+            if (FileOpenFileWithId(ftpdata_state->files, &sbcfg, 0ULL,
+                        (uint8_t *)ftpdata_state->file_name, ftpdata_state->file_len, input,
+                        input_len, flags) != 0) {
+                SCLogDebug("Can't open file");
+                ret = -1;
+            }
+            ftpdata_state->tx_data.files_opened = 1;
         }
-        FlowFreeStorageById(f, AppLayerExpectationGetFlowId());
-        ftpdata_state->tx_data.files_opened = 1;
+        SCFlowFreeStorageById(f, AppLayerExpectationGetFlowId());
+
+        ftpdata_state->initialized = true;
     } else {
-        if (ftpdata_state->state == FTPDATA_STATE_FINISHED) {
-            SCLogDebug("state is already finished");
-            DEBUG_VALIDATE_BUG_ON(input_len); // data after state finished is a bug.
-            SCReturnStruct(APP_LAYER_OK);
-        }
         if ((direction & ftpdata_state->direction) == 0) {
             if (input_len) {
                 // TODO set event for data in wrong direction
@@ -1092,7 +1202,12 @@ static AppLayerResult FTPDataParse(Flow *f, FtpDataState *ftpdata_state,
                     (ftpdata_state->direction & STREAM_TOSERVER) ? "toserver" : "toclient");
             SCReturnStruct(APP_LAYER_OK);
         }
-        if (input_len != 0) {
+        if (ftpdata_state->state == FTPDATA_STATE_FINISHED) {
+            SCLogDebug("state is already finished");
+            DEBUG_VALIDATE_BUG_ON(input_len); // data after state finished is a bug.
+            SCReturnStruct(APP_LAYER_OK);
+        }
+        if (ftpdata_state->file_name && input_len != 0) {
             ret = FileAppendData(ftpdata_state->files, &sbcfg, input, input_len);
             if (ret == -2) {
                 ret = 0;
@@ -1108,7 +1223,9 @@ static AppLayerResult FTPDataParse(Flow *f, FtpDataState *ftpdata_state,
 
     DEBUG_VALIDATE_BUG_ON((direction & ftpdata_state->direction) == 0); // should be unreachable
     if (eof) {
-        ret = FileCloseFile(ftpdata_state->files, &sbcfg, NULL, 0, flags);
+        if (ftpdata_state->file_name) {
+            ret = FileCloseFile(ftpdata_state->files, &sbcfg, NULL, 0, flags);
+        }
         ftpdata_state->state = FTPDATA_STATE_FINISHED;
         SCLogDebug("closed because of eof: state now FTPDATA_STATE_FINISHED");
     }
@@ -1391,13 +1508,13 @@ uint16_t JsonGetNextLineFromBuffer(const char *buffer, const uint16_t len)
         return UINT16_MAX;
     }
 
-    char *c = strchr(buffer, '\n');
+    const char *c = strchr(buffer, '\n');
     return c == NULL ? len : (uint16_t)(c - buffer + 1);
 }
 
-bool EveFTPDataAddMetadata(void *vtx, SCJsonBuilder *jb)
+bool EveFTPDataAddMetadata(const void *vtx, void *jb)
 {
-    const FtpDataState *ftp_state = (FtpDataState *)vtx;
+    const FtpDataState *ftp_state = vtx;
     SCJbOpenObject(jb, "ftp_data");
 
     if (ftp_state->file_name) {
@@ -1407,8 +1524,23 @@ bool EveFTPDataAddMetadata(void *vtx, SCJsonBuilder *jb)
         case FTP_COMMAND_STOR:
             JB_SET_STRING(jb, "command", "STOR");
             break;
+        case FTP_COMMAND_APPE:
+            JB_SET_STRING(jb, "command", "APPE");
+            break;
+        case FTP_COMMAND_STOU:
+            JB_SET_STRING(jb, "command", "STOU");
+            break;
         case FTP_COMMAND_RETR:
             JB_SET_STRING(jb, "command", "RETR");
+            break;
+        case FTP_COMMAND_NLST:
+            JB_SET_STRING(jb, "command", "NLST");
+            break;
+        case FTP_COMMAND_LIST:
+            JB_SET_STRING(jb, "command", "LIST");
+            break;
+        case FTP_COMMAND_MLSD:
+            JB_SET_STRING(jb, "command", "MLSD");
             break;
         default:
             break;
@@ -1497,7 +1629,7 @@ static int FTPParserTest11(void)
     r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP,
                                 STREAM_TOSERVER, ftpbuf2,
                                 sizeof(ftpbuf2) - 1);
-    FAIL_IF(r == 0);
+    FAIL_IF(r != 0);
 
     FtpState *ftp_state = f.alstate;
     FAIL_IF_NULL(ftp_state);
@@ -1545,7 +1677,7 @@ static int FTPParserTest12(void)
     r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP,
                                 STREAM_TOSERVER, ftpbuf2,
                                 sizeof(ftpbuf2) - 1);
-    FAIL_IF(r == 0);
+    FAIL_IF(r != 0);
 
     FtpState *ftp_state = f.alstate;
     FAIL_IF_NULL(ftp_state);
@@ -1557,6 +1689,307 @@ static int FTPParserTest12(void)
     StreamTcpFreeConfig(true);
     PASS;
 }
+
+/** \test A command padded with trailing whitespace must leave the memuse
+ *        counter where it found it, and the padding must not be kept. */
+static int FTPParserTest13(void)
+{
+    Flow f;
+    uint8_t ftpbuf[] = "USER anonymous                                        \r\n";
+    const char expected[] = "USER anonymous";
+    TcpSession ssn;
+
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+
+    memset(&f, 0, sizeof(f));
+    memset(&ssn, 0, sizeof(ssn));
+
+    f.protoctx = (void *)&ssn;
+    f.proto = IPPROTO_TCP;
+    f.alproto = ALPROTO_FTP;
+
+    StreamTcpInitConfig(true);
+
+    const uint64_t memuse = SC_ATOMIC_GET(ftp_memuse);
+
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOSERVER | STREAM_EOF,
+            ftpbuf, sizeof(ftpbuf) - 1);
+    FAIL_IF(r != 0);
+
+    FtpState *ftp_state = f.alstate;
+    FAIL_IF_NULL(ftp_state);
+    FAIL_IF(ftp_state->command != FTP_COMMAND_USER);
+
+    /* the request is what the transaction is freed with, so it has to be the
+     * stripped line: the padding is neither stored nor accounted */
+    FTPTransaction *tx = TAILQ_FIRST(&ftp_state->tx_list);
+    FAIL_IF_NULL(tx);
+    FAIL_IF_NULL(tx->request);
+    FAIL_IF(tx->request_length != sizeof(expected));
+    FAIL_IF(memcmp(tx->request, expected, sizeof(expected)) != 0);
+
+    FLOW_DESTROY(&f);
+    FAIL_IF(SC_ATOMIC_GET(ftp_memuse) != memuse);
+
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test The padding is stripped from the line itself, not just from the copy
+ *        kept on the transaction: what follows the copy has to see the
+ *        shortened line. */
+static int FTPParserTest14(void)
+{
+    Flow f;
+    uint8_t ftpbuf1[] = "PORT 192,168,1,1,0,80          \r\n";
+    uint8_t ftpbuf2[] = "227 OK\r\n";
+    const char expected[] = "PORT 192,168,1,1,0,80";
+    TcpSession ssn;
+
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+
+    memset(&f, 0, sizeof(f));
+    memset(&ssn, 0, sizeof(ssn));
+
+    f.protoctx = (void *)&ssn;
+    f.proto = IPPROTO_TCP;
+    f.alproto = ALPROTO_FTP;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOSERVER | STREAM_START,
+            ftpbuf1, sizeof(ftpbuf1) - 1);
+    FAIL_IF(r != 0);
+
+    FtpState *ftp_state = f.alstate;
+    FAIL_IF_NULL(ftp_state);
+    FAIL_IF(ftp_state->command != FTP_COMMAND_PORT);
+
+    /* the port line is taken from the line, so the padding must be gone */
+    FAIL_IF(ftp_state->port_line_len != sizeof(expected) - 1);
+    FAIL_IF(memcmp(ftp_state->port_line, expected, sizeof(expected) - 1) != 0);
+
+    r = AppLayerParserParse(
+            NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOCLIENT, ftpbuf2, sizeof(ftpbuf2) - 1);
+    FAIL_IF(r != 0);
+
+    FAIL_IF(ftp_state->dyn_port != 80);
+
+    FLOW_DESTROY(&f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Preliminary responses past the limit are not stored */
+static int FTPParserTest15(void)
+{
+    Flow f;
+    uint8_t ftpbuf1[] = "USER anonymous\r\n";
+    const uint8_t ppr[] = "150 \r\n";
+    const uint8_t final[] = "226 done\r\n";
+    const uint32_t nppr = 100;
+    TcpSession ssn;
+
+    uint32_t ftplen2 = nppr * (sizeof(ppr) - 1) + sizeof(final) - 1;
+    uint8_t *ftpbuf2 = SCMalloc(ftplen2);
+    FAIL_IF_NULL(ftpbuf2);
+    for (uint32_t i = 0; i < nppr; i++) {
+        memcpy(ftpbuf2 + i * (sizeof(ppr) - 1), ppr, sizeof(ppr) - 1);
+    }
+    memcpy(ftpbuf2 + nppr * (sizeof(ppr) - 1), final, sizeof(final) - 1);
+
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+
+    memset(&f, 0, sizeof(f));
+    memset(&ssn, 0, sizeof(ssn));
+
+    f.protoctx = (void *)&ssn;
+    f.proto = IPPROTO_TCP;
+    f.alproto = ALPROTO_FTP;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOSERVER | STREAM_START,
+            ftpbuf1, sizeof(ftpbuf1) - 1);
+    FAIL_IF(r != 0);
+
+    r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOCLIENT, ftpbuf2, ftplen2);
+    FAIL_IF(r != 0);
+
+    FtpState *ftp_state = f.alstate;
+    FAIL_IF_NULL(ftp_state);
+    FTPTransaction *tx = TAILQ_FIRST(&ftp_state->tx_list);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(TAILQ_NEXT(tx, next) != NULL);
+
+    uint32_t cnt = 0;
+    FTPResponseWrapper *wrapper;
+    TAILQ_FOREACH (wrapper, &tx->response_list, next) {
+        cnt++;
+    }
+    /* the preliminary responses up to the limit, then the final response */
+    FAIL_IF(cnt != ftp_max_preliminary_responses + 1);
+    FAIL_IF(tx->preliminary_response_cnt != ftp_max_preliminary_responses);
+    FAIL_IF(!AppLayerDecoderEventsIsEventSet(
+            tx->tx_data.events, FtpEventTooManyPreliminaryResponses));
+    FAIL_IF(!tx->done);
+
+    SCFree(ftpbuf2);
+    FLOW_DESTROY(&f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Multi-line replies are not limited */
+static int FTPParserTest16(void)
+{
+    Flow f;
+    uint8_t ftpbuf1[] = "FEAT\r\n";
+    const uint8_t first[] = "211-Features:\r\n";
+    const uint8_t mid[] = "211-SIZE\r\n";
+    const uint8_t last[] = "211 End\r\n";
+    const uint32_t nmid = 100;
+    TcpSession ssn;
+
+    uint32_t ftplen2 = sizeof(first) - 1 + nmid * (sizeof(mid) - 1) + sizeof(last) - 1;
+    uint8_t *ftpbuf2 = SCMalloc(ftplen2);
+    FAIL_IF_NULL(ftpbuf2);
+    uint8_t *p = ftpbuf2;
+    memcpy(p, first, sizeof(first) - 1);
+    p += sizeof(first) - 1;
+    for (uint32_t i = 0; i < nmid; i++) {
+        memcpy(p, mid, sizeof(mid) - 1);
+        p += sizeof(mid) - 1;
+    }
+    memcpy(p, last, sizeof(last) - 1);
+
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+
+    memset(&f, 0, sizeof(f));
+    memset(&ssn, 0, sizeof(ssn));
+
+    f.protoctx = (void *)&ssn;
+    f.proto = IPPROTO_TCP;
+    f.alproto = ALPROTO_FTP;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOSERVER | STREAM_START,
+            ftpbuf1, sizeof(ftpbuf1) - 1);
+    FAIL_IF(r != 0);
+
+    r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOCLIENT, ftpbuf2, ftplen2);
+    FAIL_IF(r != 0);
+
+    FtpState *ftp_state = f.alstate;
+    FAIL_IF_NULL(ftp_state);
+    FTPTransaction *tx = TAILQ_FIRST(&ftp_state->tx_list);
+    FAIL_IF_NULL(tx);
+    FAIL_IF(TAILQ_NEXT(tx, next) != NULL);
+
+    uint32_t cnt = 0;
+    FTPResponseWrapper *wrapper;
+    TAILQ_FOREACH (wrapper, &tx->response_list, next) {
+        cnt++;
+    }
+    FAIL_IF(cnt != nmid + 2);
+    FAIL_IF(AppLayerDecoderEventsIsEventSet(
+            tx->tx_data.events, FtpEventTooManyPreliminaryResponses));
+    FAIL_IF(!tx->done);
+
+    SCFree(ftpbuf2);
+    FLOW_DESTROY(&f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test Truncated preliminary responses past the limit raise the too long
+ *        event once */
+static int FTPParserTest17(void)
+{
+    Flow f;
+    uint8_t ftpbuf1[] = "USER anonymous\r\n";
+    const uint8_t ppr[] = "150 \r\n";
+    const uint32_t nlong = 3;
+    TcpSession ssn;
+
+    /* the limit in short replies, then replies longer than the line limit */
+    const uint32_t long_len = ftp_max_line_len + 16;
+    uint32_t ftplen2 = ftp_max_preliminary_responses * (sizeof(ppr) - 1) + nlong * (long_len + 2);
+    uint8_t *ftpbuf2 = SCMalloc(ftplen2);
+    FAIL_IF_NULL(ftpbuf2);
+    uint8_t *p = ftpbuf2;
+    for (uint32_t i = 0; i < ftp_max_preliminary_responses; i++) {
+        memcpy(p, ppr, sizeof(ppr) - 1);
+        p += sizeof(ppr) - 1;
+    }
+    for (uint32_t i = 0; i < nlong; i++) {
+        memcpy(p, "150 ", 4);
+        memset(p + 4, 'a', long_len - 4);
+        p += long_len;
+        memcpy(p, "\r\n", 2);
+        p += 2;
+    }
+
+    AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
+
+    memset(&f, 0, sizeof(f));
+    memset(&ssn, 0, sizeof(ssn));
+
+    f.protoctx = (void *)&ssn;
+    f.proto = IPPROTO_TCP;
+    f.alproto = ALPROTO_FTP;
+
+    StreamTcpInitConfig(true);
+
+    int r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOSERVER | STREAM_START,
+            ftpbuf1, sizeof(ftpbuf1) - 1);
+    FAIL_IF(r != 0);
+
+    r = AppLayerParserParse(NULL, alp_tctx, &f, ALPROTO_FTP, STREAM_TOCLIENT, ftpbuf2, ftplen2);
+    FAIL_IF(r != 0);
+
+    FtpState *ftp_state = f.alstate;
+    FAIL_IF_NULL(ftp_state);
+    FTPTransaction *tx = TAILQ_FIRST(&ftp_state->tx_list);
+    FAIL_IF_NULL(tx);
+
+    FAIL_IF(tx->preliminary_response_cnt != ftp_max_preliminary_responses);
+    FAIL_IF(!AppLayerDecoderEventsIsEventSet(
+            tx->tx_data.events, FtpEventTooManyPreliminaryResponses));
+    FAIL_IF(!AppLayerDecoderEventsIsEventSet(tx->tx_data.events, FtpEventResponseCommandTooLong));
+    /* each event once, however many lines were dropped */
+    FAIL_IF(tx->tx_data.events->cnt != 2);
+
+    SCFree(ftpbuf2);
+    FLOW_DESTROY(&f);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    StreamTcpFreeConfig(true);
+    PASS;
+}
+
+/** \test With a memcap set, reducing a buffer's size succeeds and lowers memuse */
+static int FTPParserTest18(void)
+{
+    const uint64_t saved_memcap = ftp_config_memcap;
+    ftp_config_memcap = 1024 * 1024;
+
+    void *ptr = FTPCalloc(1, 1024);
+    FAIL_IF_NULL(ptr);
+    const uint64_t memuse = SC_ATOMIC_GET(ftp_memuse);
+
+    void *smaller = FTPRealloc(ptr, 1024, 512);
+    FAIL_IF_NULL(smaller);
+    FAIL_IF(SC_ATOMIC_GET(ftp_memuse) != memuse - 512);
+
+    FTPFree(smaller, 512);
+    ftp_config_memcap = saved_memcap;
+    PASS;
+}
 #endif /* UNITTESTS */
 
 void FTPParserRegisterTests(void)
@@ -1565,6 +1998,11 @@ void FTPParserRegisterTests(void)
     UtRegisterTest("FTPParserTest01", FTPParserTest01);
     UtRegisterTest("FTPParserTest11", FTPParserTest11);
     UtRegisterTest("FTPParserTest12", FTPParserTest12);
+    UtRegisterTest("FTPParserTest13", FTPParserTest13);
+    UtRegisterTest("FTPParserTest14", FTPParserTest14);
+    UtRegisterTest("FTPParserTest15", FTPParserTest15);
+    UtRegisterTest("FTPParserTest16", FTPParserTest16);
+    UtRegisterTest("FTPParserTest17", FTPParserTest17);
+    UtRegisterTest("FTPParserTest18", FTPParserTest18);
 #endif /* UNITTESTS */
 }
-

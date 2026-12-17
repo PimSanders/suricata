@@ -16,6 +16,7 @@
  */
 
 use crate::applayer::{self, *};
+use crate::conf::{conf_get, get_memval};
 use crate::core::{self, *};
 use crate::dcerpc::parser;
 use crate::direction::{Direction, DIR_BOTH};
@@ -24,15 +25,14 @@ use crate::frames::*;
 use nom8::error::{Error, ErrorKind};
 use nom8::number::Endianness;
 use nom8::{Err, IResult, Needed};
+use std;
+use std::cmp;
+use std::collections::VecDeque;
+use std::ffi::CString;
 use suricata_sys::sys::{
     AppLayerParserState, AppProto, SCAppLayerParserConfParserEnabled,
     SCAppLayerProtoDetectConfProtoDetectionEnabled, SCAppLayerProtoDetectPMRegisterPatternCSwPP,
 };
-use std;
-use std::cmp;
-use std::ffi::CString;
-use std::collections::VecDeque;
-use crate::conf::{conf_get, get_memval};
 
 pub static mut DCERPC_MAX_STUB_SIZE: u32 = 1048576;
 
@@ -171,6 +171,15 @@ pub fn get_resp_type_for_req(t: u8) -> u8 {
     }
 }
 
+/// Check if `resp` is a valid reply to `req`, including the failure replies
+pub fn is_resp_type_for_req(req: u8, resp: u8) -> bool {
+    match resp {
+        DCERPC_TYPE_FAULT => req == DCERPC_TYPE_REQUEST || req == DCERPC_TYPE_ALTER_CONTEXT,
+        DCERPC_TYPE_BINDNAK => req == DCERPC_TYPE_BIND,
+        _ => get_resp_type_for_req(req) == resp,
+    }
+}
+
 pub fn get_req_type_for_resp(t: u8) -> u8 {
     match t {
         DCERPC_TYPE_RESPONSE => DCERPC_TYPE_REQUEST,
@@ -183,7 +192,6 @@ pub fn get_req_type_for_resp(t: u8) -> u8 {
 pub fn cfg_max_stub_size() -> u32 {
     unsafe { DCERPC_MAX_STUB_SIZE }
 }
-
 
 #[derive(Default, Debug)]
 pub struct DCERPCTransaction {
@@ -206,6 +214,8 @@ pub struct DCERPCTransaction {
     pub resp_lost: bool,
     pub req_cmd: u8,
     pub resp_cmd: u8,
+    pub req_seen: bool,
+    pub resp_seen: bool,
     pub activityuuid: Vec<u8>,
     pub seqnum: u32,
     pub tx_data: AppLayerTxData,
@@ -213,8 +223,7 @@ pub struct DCERPCTransaction {
 
 impl Transaction for DCERPCTransaction {
     fn id(&self) -> u64 {
-        // need +1 to match state.tx_id
-        self.id + 1
+        self.id
     }
 }
 
@@ -223,12 +232,12 @@ impl DCERPCTransaction {
         return Self {
             stub_data_buffer_ts: Vec::new(),
             stub_data_buffer_tc: Vec::new(),
-            req_cmd: DCERPC_TYPE_REQUEST,
-            resp_cmd: DCERPC_TYPE_RESPONSE,
             activityuuid: Vec::new(),
+            req_cmd: DCERPC_TYPE_UNKNOWN,
+            resp_cmd: DCERPC_TYPE_UNKNOWN,
             tx_data: AppLayerTxData::new(),
             ..Default::default()
-        }
+        };
     }
 
     pub fn get_req_ctxid(&self) -> u16 {
@@ -241,10 +250,6 @@ impl DCERPCTransaction {
 
     pub fn get_req_opnum(&self) -> u16 {
         self.opnum
-    }
-
-    pub fn get_endianness(&self) -> u8 {
-        self.endianness
     }
 }
 
@@ -264,6 +269,8 @@ pub struct DCERPCUuidEntry {
     pub version: u16,
     pub versionminor: u16,
     pub flags: u16,
+    pub call_id: u32,
+    pub acked: bool,
 }
 
 impl DCERPCUuidEntry {
@@ -282,13 +289,13 @@ pub struct Uuid {
     pub node: Vec<u8>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct DCERPCHdr {
     pub rpc_vers: u8,
     pub rpc_vers_minor: u8,
     pub hdrtype: u8,
     pub pfc_flags: u8,
-    pub packed_drep: Vec<u8>,
+    pub packed_drep: [u8; 4],
     pub frag_length: u16,
     pub auth_length: u16,
     pub call_id: u32,
@@ -326,8 +333,7 @@ pub struct DCERPCBindAck {
 
 #[derive(Default, Debug)]
 pub struct DCERPCState {
-    pub bind: Option<DCERPCBind>,
-    pub bindack: Option<DCERPCBindAck>,
+    pub interface_uuids: Vec<DCERPCUuidEntry>,
     pub transactions: VecDeque<DCERPCTransaction>,
     tx_index_completed: usize,
     pub pad: u8,
@@ -355,16 +361,16 @@ impl DCERPCState {
     pub fn new() -> Self {
         return Self {
             ..Default::default()
-        }
+        };
     }
 
     fn create_tx(&mut self, hdr: &DCERPCHdr) -> DCERPCTransaction {
         let mut tx = DCERPCTransaction::new();
         let endianness = hdr.packed_drep[0] & 0x10;
+        self.tx_id += 1;
         tx.id = self.tx_id;
         tx.call_id = hdr.call_id;
         tx.endianness = endianness;
-        self.tx_id += 1;
         if self.transactions.len() > unsafe { DCERPC_MAX_TX } {
             let mut index = self.tx_index_completed;
             for tx_old in &mut self.transactions.range_mut(self.tx_index_completed..) {
@@ -384,22 +390,22 @@ impl DCERPCState {
     }
 
     pub fn free_tx(&mut self, tx_id: u64) {
-        SCLogDebug!("Freeing TX with ID {} TX.ID {}", tx_id, tx_id+1);
-        let len = self.transactions.len();
-        let mut found = false;
-        let mut index = 0;
-        for i in 0..len {
-            let tx = &self.transactions[i];
-            if tx.id == tx_id { //+ 1 {
-                found = true;
-                index = i;
-                SCLogDebug!("tx {} progress {}/{}", tx.id, tx.req_done, tx.resp_done);
-                break;
-            }
-        }
-        if found {
-            SCLogDebug!("freeing TX with ID {} TX.ID {} at index {} left: {} max id: {}",
-                            tx_id, tx_id+1, index, self.transactions.len(), self.tx_id);
+        SCLogDebug!("Freeing TX with ID {} TX.ID {}", tx_id, tx_id + 1);
+        if let Some(index) = self.transactions.iter().position(|tx| tx.id == tx_id + 1) {
+            SCLogDebug!(
+                "tx {} progress {}/{}",
+                self.transactions[index].id,
+                self.transactions[index].req_done,
+                self.transactions[index].resp_done
+            );
+            SCLogDebug!(
+                "freeing TX with ID {} TX.ID {} at index {} left: {} max id: {}",
+                tx_id,
+                tx_id + 1,
+                index,
+                self.transactions.len(),
+                self.tx_id
+            );
             self.tx_index_completed = 0;
             self.transactions.remove(index);
         }
@@ -416,7 +422,7 @@ impl DCERPCState {
     /// Option mutable reference to DCERPCTransaction
     pub fn get_tx(&mut self, tx_id: u64) -> Option<&mut DCERPCTransaction> {
         for tx in &mut self.transactions {
-            let found = tx.id == tx_id;
+            let found = tx.id == tx_id + 1;
             if found {
                 return Some(tx);
             }
@@ -433,7 +439,9 @@ impl DCERPCState {
     ///
     /// Return value:
     /// Option mutable reference to DCERPCTransaction
-    pub fn get_tx_by_call_id(&mut self, call_id: u32, dir: Direction, cmd: u8) -> Option<&mut DCERPCTransaction> {
+    pub fn get_tx_by_call_id(
+        &mut self, call_id: u32, dir: Direction, cmd: u8,
+    ) -> Option<&mut DCERPCTransaction> {
         for tx in &mut self.transactions {
             let found = tx.call_id == call_id;
             if found {
@@ -442,8 +450,8 @@ impl DCERPCState {
                         if tx.req_done || tx.req_lost {
                             continue;
                         }
-                        let resp_cmd = get_resp_type_for_req(cmd);
-                        if resp_cmd != tx.resp_cmd {
+                        /* do not match if the transaction's command does not match expected */
+                        if tx.req_cmd != cmd && get_req_type_for_resp(tx.resp_cmd) != cmd {
                             continue;
                         }
                     }
@@ -451,8 +459,8 @@ impl DCERPCState {
                         if tx.resp_done || tx.resp_lost {
                             continue;
                         }
-                        let req_cmd = get_req_type_for_resp(cmd);
-                        if req_cmd != tx.req_cmd {
+                        /* do not match if the transaction's command does not match expected */
+                        if tx.resp_cmd != cmd && !is_resp_type_for_req(tx.req_cmd, cmd) {
                             continue;
                         }
                     }
@@ -466,10 +474,15 @@ impl DCERPCState {
     }
 
     fn post_gap_housekeeping(&mut self, dir: Direction) {
-        SCLogDebug!("ts ssn gap: {:?}, tc ssn gap: {:?}, dir: {:?}", self.ts_ssn_gap, self.tc_ssn_gap, dir);
+        SCLogDebug!(
+            "ts ssn gap: {:?}, tc ssn gap: {:?}, dir: {:?}",
+            self.ts_ssn_gap,
+            self.tc_ssn_gap,
+            dir
+        );
         if self.ts_ssn_gap && dir == Direction::ToServer {
             for tx in &mut self.transactions {
-                if tx.id >= self.tx_id {
+                if tx.id > self.tx_id {
                     SCLogDebug!("post_gap_housekeeping: done");
                     break;
                 }
@@ -483,7 +496,7 @@ impl DCERPCState {
             }
         } else if self.tc_ssn_gap && dir == Direction::ToClient {
             for tx in &mut self.transactions {
-                if tx.id >= self.tx_id {
+                if tx.id > self.tx_id {
                     SCLogDebug!("post_gap_housekeeping: done");
                     break;
                 }
@@ -502,7 +515,7 @@ impl DCERPCState {
         }
     }
 
-    pub fn search_dcerpc_record<'a>(&mut self, i: &'a[u8]) -> IResult<&'a[u8], &'a[u8]> {
+    pub fn search_dcerpc_record<'a>(&mut self, i: &'a [u8]) -> IResult<&'a [u8], &'a [u8]> {
         let mut d = i;
         while d.len() >= 2 {
             if d[0] == 0x05 && d[1] == 0x00 {
@@ -513,13 +526,20 @@ impl DCERPCState {
         Err(Err::Incomplete(Needed::new(2_usize - d.len())))
     }
 
-    pub fn handle_bindctxitem(&mut self, input: &[u8], uuid_internal_id: u16, hdr: &DCERPCHdr) -> i32 {
-        let endianness = if hdr.packed_drep[0] & 0x10 == 0 { Endianness::Big } else { Endianness::Little };
+    pub fn handle_bindctxitem(
+        &mut self, input: &[u8], uuid_internal_id: u16, hdr: &DCERPCHdr,
+    ) -> i32 {
+        let endianness = if hdr.packed_drep[0] & 0x10 == 0 {
+            Endianness::Big
+        } else {
+            Endianness::Little
+        };
         match parser::parse_bindctx_item(input, endianness) {
             Ok((leftover_bytes, ctxitem)) => {
                 let mut uuidentry = DCERPCUuidEntry::new();
                 uuidentry.uuid = ctxitem.uuid;
                 uuidentry.internal_id = uuid_internal_id;
+                uuidentry.call_id = hdr.call_id;
                 uuidentry.ctxid = ctxitem.ctxid;
                 uuidentry.version = ctxitem.version;
                 uuidentry.versionminor = ctxitem.versionminor;
@@ -529,9 +549,15 @@ impl DCERPCState {
                 if pfcflags & PFC_FIRST_FRAG > 0 {
                     uuidentry.flags |= DCERPC_UUID_ENTRY_FLAG_FF;
                 }
-                if let Some(ref mut bind) = self.bind {
-                    SCLogDebug!("DCERPC BIND CtxItem: Pushing uuid: {:?}", uuidentry);
-                    bind.uuid_list.push(uuidentry);
+                for uuid in self.interface_uuids.iter_mut() {
+                    if uuid.ctxid == uuidentry.ctxid {
+                        *uuid = uuidentry;
+                        return (input.len() - leftover_bytes.len()) as i32;
+                    }
+                }
+                // arbitrary bound
+                if self.interface_uuids.len() < 64 {
+                    self.interface_uuids.push(uuidentry);
                 }
                 (input.len() - leftover_bytes.len()) as i32
             }
@@ -554,7 +580,6 @@ impl DCERPCState {
         match parser::parse_dcerpc_bind(input) {
             Ok((leftover_bytes, header)) => {
                 let numctxitems = header.numctxitems;
-                self.bind = Some(header);
                 for i in 0..numctxitems {
                     retval = self.handle_bindctxitem(&input[idx as usize..], i as u16, hdr);
                     if retval == -1 {
@@ -565,9 +590,13 @@ impl DCERPCState {
                 }
                 let mut tx = self.create_tx(hdr);
                 tx.req_cmd = hdr.hdrtype;
+                tx.req_seen = true;
                 tx.req_done = true;
                 if let Some(flow) = self.flow {
-                    sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToServer as i32);
+                    sc_app_layer_parser_trigger_raw_stream_inspection(
+                        flow,
+                        Direction::ToServer as i32,
+                    );
                 }
                 tx.frag_cnt_ts = 1;
                 self.transactions.push_back(tx);
@@ -588,23 +617,19 @@ impl DCERPCState {
         }
     }
 
-    pub fn process_bindack_pdu(&mut self, input: &[u8]) -> i32 {
+    pub fn process_bindack_pdu(&mut self, input: &[u8], call_id: u32) -> i32 {
         match parser::parse_dcerpc_bindack(input) {
-            Ok((leftover_bytes, mut back)) => {
-                if let Some(ref mut bind) = self.bind {
-                    for (uuid_internal_id, r) in back.ctxitems.iter().enumerate() {
-                        for uuid in bind.uuid_list.iter_mut() {
-                            if uuid.internal_id == uuid_internal_id as u16 {
-                                uuid.result = r.ack_result;
-                                if uuid.result != 0 {
-                                    break;
-                                }
-                                back.accepted_uuid_list.push(uuid.clone());
+            Ok((leftover_bytes, back)) => {
+                for (uuid_internal_id, r) in back.ctxitems.iter().enumerate() {
+                    for uuid in self.interface_uuids.iter_mut().rev() {
+                        if uuid.internal_id == uuid_internal_id as u16 && uuid.call_id == call_id {
+                            uuid.result = r.ack_result;
+                            uuid.acked = true;
+                            if uuid.result == 0 {
                                 SCLogDebug!("DCERPC BINDACK accepted UUID: {:?}", uuid);
                             }
                         }
                     }
-                    self.bindack = Some(back);
                 }
                 (input.len() - leftover_bytes.len()) as i32
             }
@@ -621,7 +646,9 @@ impl DCERPCState {
         }
     }
 
-    pub fn handle_stub_data(&mut self, input: &[u8], input_len: usize, dir: Direction, hdr: &DCERPCHdr) -> u16 {
+    pub fn handle_stub_data(
+        &mut self, input: &[u8], input_len: usize, dir: Direction, hdr: &DCERPCHdr,
+    ) -> u16 {
         let retval;
         let hdrpfcflags = hdr.pfc_flags;
         let padleft = self.padleft;
@@ -637,40 +664,46 @@ impl DCERPCState {
 
         // Update the stub params based on the packet type
         match hdrtype {
-                DCERPC_TYPE_REQUEST => {
-                    retval = evaluate_stub_params(
-                        input,
-                        input_len,
-                        hdrpfcflags,
-                        padleft,
-                        &mut tx.stub_data_buffer_ts,
-                        &mut tx.stub_data_buffer_reset_ts,
+            DCERPC_TYPE_REQUEST => {
+                retval = evaluate_stub_params(
+                    input,
+                    input_len,
+                    hdrpfcflags,
+                    padleft,
+                    &mut tx.stub_data_buffer_ts,
+                    &mut tx.stub_data_buffer_reset_ts,
+                );
+                tx.req_done = tx.stub_data_buffer_reset_ts;
+                tx.frag_cnt_ts = tx.frag_cnt_ts.saturating_add(1);
+                if let Some(flow) = self.flow {
+                    sc_app_layer_parser_trigger_raw_stream_inspection(
+                        flow,
+                        Direction::ToServer as i32,
                     );
-                    tx.req_done = tx.stub_data_buffer_reset_ts;
-                    tx.frag_cnt_ts += 1;
-                    if let Some(flow) = self.flow {
-                        sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToServer as i32);
-                    }
                 }
-                DCERPC_TYPE_RESPONSE => {
-                    retval = evaluate_stub_params(
-                        input,
-                        input_len,
-                        hdrpfcflags,
-                        padleft,
-                        &mut tx.stub_data_buffer_tc,
-                        &mut tx.stub_data_buffer_reset_tc,
+            }
+            DCERPC_TYPE_RESPONSE => {
+                retval = evaluate_stub_params(
+                    input,
+                    input_len,
+                    hdrpfcflags,
+                    padleft,
+                    &mut tx.stub_data_buffer_tc,
+                    &mut tx.stub_data_buffer_reset_tc,
+                );
+                tx.resp_done = tx.stub_data_buffer_reset_tc;
+                tx.frag_cnt_tc = tx.frag_cnt_tc.saturating_add(1);
+                if let Some(flow) = self.flow {
+                    sc_app_layer_parser_trigger_raw_stream_inspection(
+                        flow,
+                        Direction::ToClient as i32,
                     );
-                    tx.resp_done = tx.stub_data_buffer_reset_tc;
-                    tx.frag_cnt_tc += 1;
-                    if let Some(flow) = self.flow {
-                        sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToClient as i32);
-                    }
                 }
-                _ => {
-                    SCLogDebug!("Unrecognized packet type");
-                    return 0;
-                }
+            }
+            _ => {
+                SCLogDebug!("Unrecognized packet type");
+                return 0;
+            }
         }
         // Update the remaining fragment length
         self.padleft -= retval;
@@ -688,7 +721,9 @@ impl DCERPCState {
     /// Return value:
     /// * Success: Number of bytes successfully parsed.
     /// * Failure: -1 in case fragment length defined by header mismatches the data.
-    pub fn handle_common_stub(&mut self, input: &[u8], bytes_consumed: usize, dir: Direction, hdr: &DCERPCHdr) -> i32 {
+    pub fn handle_common_stub(
+        &mut self, input: &[u8], bytes_consumed: usize, dir: Direction, hdr: &DCERPCHdr,
+    ) -> i32 {
         let fraglen = hdr.frag_length;
         if (fraglen as usize) < bytes_consumed + (DCERPC_HDR_LEN as usize) {
             return -1;
@@ -719,15 +754,21 @@ impl DCERPCState {
     }
 
     pub fn process_request_pdu(&mut self, input: &[u8], hdr: &DCERPCHdr) -> i32 {
-        let endianness = if hdr.packed_drep[0] & 0x10 == 0 { Endianness::Big } else { Endianness::Little };
+        let endianness = if hdr.packed_drep[0] & 0x10 == 0 {
+            Endianness::Big
+        } else {
+            Endianness::Little
+        };
         match parser::parse_dcerpc_request(input, endianness) {
             Ok((leftover_input, request)) => {
                 let call_id = hdr.call_id;
                 let hdr_type = hdr.hdrtype;
-                let mut transaction = self.get_tx_by_call_id(call_id, Direction::ToServer, hdr_type);
+                let mut transaction =
+                    self.get_tx_by_call_id(call_id, Direction::ToServer, hdr_type);
                 match transaction {
                     Some(ref mut tx) => {
                         tx.req_cmd = hdr_type;
+                        tx.req_seen = true;
                         tx.ctxid = request.ctxid;
                         tx.opnum = request.opnum;
                         tx.first_request_seen = request.first_request_seen;
@@ -735,6 +776,7 @@ impl DCERPCState {
                     None => {
                         let mut tx = self.create_tx(hdr);
                         tx.req_cmd = hdr_type;
+                        tx.req_seen = true;
                         tx.ctxid = request.ctxid;
                         tx.opnum = request.opnum;
                         tx.first_request_seen = request.first_request_seen;
@@ -762,14 +804,34 @@ impl DCERPCState {
         }
     }
 
-    pub fn handle_input_data(&mut self, stream_slice: StreamSlice, direction: Direction) -> AppLayerResult {
-        let retval;
+    fn save_unhandled_ptypes(&mut self, hdr: &DCERPCHdr, direction: Direction) {
+        /* Create tx even on unhandled PDU types to be able to
+         * at least issue a match on header only fields */
+        let mut tx = self.create_tx(hdr);
+        if direction == Direction::ToServer {
+            tx.req_cmd = hdr.hdrtype;
+            tx.req_seen = true;
+        } else {
+            tx.resp_cmd = hdr.hdrtype;
+            tx.resp_seen = true;
+        }
+        tx.req_done = true;
+        tx.resp_done = true;
+        self.transactions.push_back(tx);
+        // recognized DCERPC PDU types that we do not process
+        SCLogDebug!("Unhandled packet type: {:?}", hdr.hdrtype);
+    }
+
+    pub fn handle_input_data(
+        &mut self, stream_slice: StreamSlice, direction: Direction,
+    ) -> AppLayerResult {
         let mut cur_i = stream_slice.as_slice();
         let mut consumed = 0u32;
-        let mut rem = cur_i.len() as u32;
 
         // Skip the record since this means that its in the middle of a known length record
-        if (self.ts_gap && direction == Direction::ToServer) || (self.tc_gap && direction == Direction::ToClient) {
+        if (self.ts_gap && direction == Direction::ToServer)
+            || (self.tc_gap && direction == Direction::ToClient)
+        {
             SCLogDebug!("Trying to catch up after GAP (input {})", cur_i.len());
             match self.search_dcerpc_record(cur_i) {
                 Ok((_, pg)) => {
@@ -780,12 +842,12 @@ impl DCERPCState {
                     match direction {
                         Direction::ToServer => {
                             self.ts_gap = false;
-                        },
+                        }
                         Direction::ToClient => {
                             self.tc_gap = false;
                         }
                     }
-                },
+                }
                 _ => {
                     consumed = cur_i.len() as u32;
                     // At least 2 bytes are required to know if a new record is beginning
@@ -796,10 +858,9 @@ impl DCERPCState {
                     }
                     SCLogDebug!("DCERPC record NOT found");
                     return AppLayerResult::incomplete(consumed, 2);
-                },
+                }
             }
         }
-        rem -= consumed;
 
         let mut flow = std::ptr::null_mut();
         if let Some(f) = self.flow {
@@ -807,16 +868,18 @@ impl DCERPCState {
         }
         // Check if header data was complete. In case of EoF or incomplete data, wait for more
         // data else return error
-        let hdr = match parser::parse_dcerpc_header(cur_i) {
+
+        while !cur_i.is_empty() {
+            let hdr = match parser::parse_dcerpc_header(cur_i) {
                 Ok((_leftover_bytes, header)) => {
                     if header.rpc_vers != 5
                         || (header.rpc_vers_minor != 0 && header.rpc_vers_minor != 1)
                     {
                         SCLogDebug!(
-                            "DCERPC Header did not validate. Major version: {:?} Minor version: {:?}",
-                            header.rpc_vers,
-                            header.rpc_vers_minor
-                        );
+                        "DCERPC Header did not validate. Major version: {:?} Minor version: {:?}",
+                        header.rpc_vers,
+                        header.rpc_vers_minor
+                    );
                         return AppLayerResult::err();
                     }
                     header
@@ -826,7 +889,10 @@ impl DCERPCState {
                     SCLogDebug!("Insufficient data while parsing DCERPC header");
                     return AppLayerResult::incomplete(consumed, DCERPC_HDR_LEN as u32);
                 }
-                Err(Err::Error(Error{code:ErrorKind::Eof, ..})) => {
+                Err(Err::Error(Error {
+                    code: ErrorKind::Eof,
+                    ..
+                })) => {
                     SCLogDebug!("EoF reached while parsing DCERPC header");
                     return AppLayerResult::incomplete(consumed, DCERPC_HDR_LEN as u32);
                 }
@@ -836,98 +902,183 @@ impl DCERPCState {
                     return AppLayerResult::err();
                 }
             };
-        let parsed = DCERPC_HDR_LEN;
-        let fraglen = hdr.frag_length;
-        match fraglen.cmp(&parsed) {
-            cmp::Ordering::Less => {
-                // fragment length should at least be header length
-                SCLogDebug!("Erroneous fragment length");
-                return AppLayerResult::err();
-            },
-            cmp::Ordering::Equal => {
-                // input only consists of the header and that was consumed, so, return early
-                return AppLayerResult::ok();
-            }
-            cmp::Ordering::Greater => {}
-        }
-
-        // rem == bytes consumed to move past gap; so those were not a part of the fragment
-        if rem < fraglen as u32 {
-            SCLogDebug!("Possibly fragmented data, waiting for more..");
-            return AppLayerResult::incomplete(consumed, fraglen.into());
-        }
-
-        let hdrtype = hdr.hdrtype;
-
-        let _hdr = Frame::new(flow, &stream_slice, &cur_i[consumed as usize..], DCERPC_HDR_LEN as i64, DCERPCFrameType::Hdr as u8, None);
-        let _pdu = Frame::new(flow, &stream_slice, &cur_i[consumed as usize..], fraglen as i64, DCERPCFrameType::Pdu as u8, None);
-        if fraglen >= DCERPC_HDR_LEN && rem > DCERPC_HDR_LEN as u32 {
-            let _data = Frame::new(flow, &stream_slice, &cur_i[(consumed + DCERPC_HDR_LEN as u32) as usize..], (fraglen - DCERPC_HDR_LEN) as i64, DCERPCFrameType::Data as u8, None);
-        }
-        let current_call_id = hdr.call_id;
-
-        debug_validate_bug_on!(parsed > fraglen);
-        match hdrtype {
-            DCERPC_TYPE_BIND | DCERPC_TYPE_ALTER_CONTEXT => {
-                retval = self.process_bind_pdu(&cur_i[parsed as usize..fraglen as usize], &hdr);
-                if retval == -1 {
+            let parsed = DCERPC_HDR_LEN;
+            let fraglen = hdr.frag_length;
+            match fraglen.cmp(&parsed) {
+                cmp::Ordering::Less => {
+                    // fragment length should at least be header length
+                    SCLogDebug!("Erroneous fragment length");
                     return AppLayerResult::err();
                 }
-            }
-            DCERPC_TYPE_BINDACK | DCERPC_TYPE_ALTER_CONTEXT_RESP => {
-                retval = self.process_bindack_pdu(&cur_i[parsed as usize..fraglen as usize]);
-                if retval == -1 {
-                    return AppLayerResult::err();
-                }
-                let tx = if let Some(tx) = self.get_tx_by_call_id(current_call_id, Direction::ToClient, hdrtype) {
-                    tx.resp_cmd = hdrtype;
-                    tx
-                } else {
-                    let mut tx = self.create_tx(&hdr);
-                    tx.resp_cmd = hdrtype;
-                    self.transactions.push_back(tx);
-                    self.transactions.back_mut().unwrap()
-                };
-                tx.resp_done = true;
-                tx.frag_cnt_tc = 1;
-                if let Some(flow) = self.flow {
-                    sc_app_layer_parser_trigger_raw_stream_inspection(flow, Direction::ToClient as i32);
-                }
-            }
-            DCERPC_TYPE_REQUEST => {
-                retval = self.process_request_pdu(&cur_i[parsed as usize..fraglen as usize], &hdr);
-                if retval < 0 {
-                    return AppLayerResult::err();
-                }
-                // In case the response came first, the transaction would complete later when
-                // the corresponding request also comes through
-            }
-            DCERPC_TYPE_RESPONSE => {
-                let transaction = self.get_tx_by_call_id(current_call_id, Direction::ToClient, hdrtype);
-                match transaction {
-                    Some(tx) => {
-                        tx.resp_cmd = hdrtype;
+                cmp::Ordering::Equal => {
+                    // input only consists of the header and that was consumed, so, return early
+                    cur_i = &cur_i[fraglen as usize..];
+                    consumed += fraglen as u32;
+                    // save header-only PDU types too
+                    if matches!(
+                        hdr.hdrtype,
+                        DCERPC_TYPE_SHUTDOWN | DCERPC_TYPE_CO_CANCEL | DCERPC_TYPE_ORPHANED
+                    ) {
+                        self.save_unhandled_ptypes(&hdr, direction);
+                        /* DCERPC_TYPE_CO_CANCEL and ORPHANED can optionally be more than header
+                         * too so they're also handled later on the in the unrecognized branch */
                     }
-                    None => {
+                    continue;
+                }
+                cmp::Ordering::Greater => {}
+            }
+
+            if cur_i.len() < fraglen as usize {
+                SCLogDebug!("Possibly fragmented data, waiting for more..");
+                return AppLayerResult::incomplete(consumed, fraglen.into());
+            }
+
+            let hdrtype = hdr.hdrtype;
+
+            let _hdr = Frame::new(
+                flow,
+                &stream_slice,
+                cur_i,
+                parsed as i64,
+                DCERPCFrameType::Hdr as u8,
+                None,
+            );
+            let _pdu = Frame::new(
+                flow,
+                &stream_slice,
+                cur_i,
+                fraglen as i64,
+                DCERPCFrameType::Pdu as u8,
+                None,
+            );
+            if fraglen >= DCERPC_HDR_LEN && cur_i.len() > DCERPC_HDR_LEN as usize {
+                let _data = Frame::new(
+                    flow,
+                    &stream_slice,
+                    &cur_i[DCERPC_HDR_LEN as usize..],
+                    (fraglen - DCERPC_HDR_LEN) as i64,
+                    DCERPCFrameType::Data as u8,
+                    None,
+                );
+            }
+            let current_call_id = hdr.call_id;
+
+            debug_validate_bug_on!(parsed > fraglen);
+            match hdrtype {
+                DCERPC_TYPE_BIND | DCERPC_TYPE_ALTER_CONTEXT => {
+                    let retval =
+                        self.process_bind_pdu(&cur_i[parsed as usize..fraglen as usize], &hdr);
+                    if retval == -1 {
+                        return AppLayerResult::err();
+                    }
+                }
+                DCERPC_TYPE_BINDACK | DCERPC_TYPE_ALTER_CONTEXT_RESP => {
+                    let retval = self.process_bindack_pdu(
+                        &cur_i[parsed as usize..fraglen as usize],
+                        hdr.call_id,
+                    );
+                    if retval == -1 {
+                        return AppLayerResult::err();
+                    }
+                    let tx = if let Some(tx) =
+                        self.get_tx_by_call_id(current_call_id, Direction::ToClient, hdrtype)
+                    {
+                        tx.resp_cmd = hdrtype;
+                        tx.resp_seen = true;
+                        tx
+                    } else {
                         let mut tx = self.create_tx(&hdr);
                         tx.resp_cmd = hdrtype;
+                        tx.resp_seen = true;
                         self.transactions.push_back(tx);
+                        self.transactions.back_mut().unwrap()
+                    };
+                    tx.resp_done = true;
+                    tx.frag_cnt_tc = 1;
+                    if let Some(flow) = self.flow {
+                        sc_app_layer_parser_trigger_raw_stream_inspection(
+                            flow,
+                            Direction::ToClient as i32,
+                        );
                     }
-                };
-                retval = self.handle_common_stub(
-                    &cur_i[parsed as usize..fraglen as usize],
-                    0,
-                    Direction::ToClient,
-                    &hdr,
-                );
-                if retval < 0 {
-                    return AppLayerResult::err();
+                }
+                DCERPC_TYPE_REQUEST => {
+                    let retval =
+                        self.process_request_pdu(&cur_i[parsed as usize..fraglen as usize], &hdr);
+                    if retval < 0 {
+                        return AppLayerResult::err();
+                    }
+                    // In case the response came first, the transaction would complete later when
+                    // the corresponding request also comes through
+                }
+                DCERPC_TYPE_RESPONSE => {
+                    let transaction =
+                        self.get_tx_by_call_id(current_call_id, Direction::ToClient, hdrtype);
+                    match transaction {
+                        Some(tx) => {
+                            tx.resp_cmd = hdrtype;
+                            tx.resp_seen = true;
+                        }
+                        None => {
+                            let mut tx = self.create_tx(&hdr);
+                            tx.resp_cmd = hdrtype;
+                            tx.resp_seen = true;
+                            self.transactions.push_back(tx);
+                        }
+                    };
+                    let retval = self.handle_common_stub(
+                        &cur_i[parsed as usize..fraglen as usize],
+                        0,
+                        Direction::ToClient,
+                        &hdr,
+                    );
+                    if retval < 0 {
+                        return AppLayerResult::err();
+                    }
+                }
+                DCERPC_TYPE_FAULT | DCERPC_TYPE_BINDNAK => {
+                    let tx = if let Some(tx) =
+                        self.get_tx_by_call_id(current_call_id, Direction::ToClient, hdrtype)
+                    {
+                        tx
+                    } else {
+                        let mut tx = self.create_tx(&hdr);
+                        /* a request matching a failure reply can't be paired later
+                         * so close the request side too */
+                        tx.req_done = true;
+                        self.transactions.push_back(tx);
+                        self.transactions.back_mut().unwrap()
+                    };
+                    tx.resp_cmd = hdrtype;
+                    tx.resp_seen = true;
+                    tx.resp_done = true;
+                    if let Some(flow) = self.flow {
+                        sc_app_layer_parser_trigger_raw_stream_inspection(
+                            flow,
+                            Direction::ToClient as i32,
+                        );
+                    }
+                }
+                DCERPC_TYPE_PING
+                | DCERPC_TYPE_WORKING
+                | DCERPC_TYPE_NOCALL
+                | DCERPC_TYPE_REJECT
+                | DCERPC_TYPE_ACK
+                | DCERPC_TYPE_CL_CANCEL
+                | DCERPC_TYPE_FACK
+                | DCERPC_TYPE_CANCEL_ACK
+                | DCERPC_TYPE_AUTH3
+                | DCERPC_TYPE_CO_CANCEL
+                | DCERPC_TYPE_ORPHANED
+                | DCERPC_TYPE_RTS => {
+                    self.save_unhandled_ptypes(&hdr, direction);
+                }
+                _ => {
+                    SCLogDebug!("Unrecognized packet type: {:?}", hdrtype);
                 }
             }
-            _ => {
-                SCLogDebug!("Unrecognized packet type: {:?}", hdrtype);
-                return AppLayerResult::err();
-            }
+            consumed += fraglen as u32;
+            cur_i = &cur_i[fraglen as usize..];
         }
 
         self.post_gap_housekeeping(direction);
@@ -936,17 +1087,16 @@ impl DCERPCState {
 }
 
 fn evaluate_stub_params(
-    input: &[u8], input_len: usize, hdrflags: u8, lenleft: u16,
-    stub_data_buffer: &mut Vec<u8>,stub_data_buffer_reset: &mut bool,
+    input: &[u8], input_len: usize, hdrflags: u8, lenleft: u16, stub_data_buffer: &mut Vec<u8>,
+    stub_data_buffer_reset: &mut bool,
 ) -> u16 {
-
     let fragtype = hdrflags & (PFC_FIRST_FRAG | PFC_LAST_FRAG);
     // min of usize and u16 is a valid u16
     let stub_len: u16 = cmp::min(lenleft as usize, input_len) as u16;
     if stub_len == 0 {
         return 0;
     }
-    if stub_len == lenleft && (fragtype == 0 || (fragtype & PFC_LAST_FRAG > 0)) {
+    if stub_len == lenleft && (fragtype & PFC_LAST_FRAG > 0) {
         *stub_data_buffer_reset = true;
     }
 
@@ -963,19 +1113,24 @@ fn evaluate_stub_params(
 
 unsafe extern "C" fn parse_request(
     flow: *mut Flow, state: *mut std::os::raw::c_void, _pstate: *mut AppLayerParserState,
-    stream_slice: StreamSlice,
-    _data: *mut std::os::raw::c_void,
+    stream_slice: StreamSlice, _data: *mut std::os::raw::c_void,
 ) -> AppLayerResult {
     let state = cast_pointer!(state, DCERPCState);
     let flags = stream_slice.flags();
 
-    SCLogDebug!("Handling request: input_len {} flags {:x} EOF {}",
-            stream_slice.len(), flags, flags & core::STREAM_EOF != 0);
+    SCLogDebug!(
+        "Handling request: input_len {} flags {:x} EOF {}",
+        stream_slice.len(),
+        flags,
+        flags & core::STREAM_EOF != 0
+    );
     if flags & core::STREAM_EOF != 0 && stream_slice.is_empty() {
         return AppLayerResult::ok();
     }
     /* START with MIDSTREAM set: record might be starting the middle. */
-    if flags & (core::STREAM_START|core::STREAM_MIDSTREAM) == (core::STREAM_START|core::STREAM_MIDSTREAM) {
+    if flags & (core::STREAM_START | core::STREAM_MIDSTREAM)
+        == (core::STREAM_START | core::STREAM_MIDSTREAM)
+    {
         state.ts_gap = true;
     }
     if !stream_slice.is_gap() {
@@ -987,8 +1142,7 @@ unsafe extern "C" fn parse_request(
 
 unsafe extern "C" fn parse_response(
     flow: *mut Flow, state: *mut std::os::raw::c_void, _pstate: *mut AppLayerParserState,
-    stream_slice: StreamSlice,
-    _data: *mut std::os::raw::c_void,
+    stream_slice: StreamSlice, _data: *mut std::os::raw::c_void,
 ) -> AppLayerResult {
     let state = cast_pointer!(state, DCERPCState);
     let flags = stream_slice.flags();
@@ -997,7 +1151,9 @@ unsafe extern "C" fn parse_response(
         return AppLayerResult::ok();
     }
     /* START with MIDSTREAM set: record might be starting the middle. */
-    if flags & (core::STREAM_START|core::STREAM_MIDSTREAM) == (core::STREAM_START|core::STREAM_MIDSTREAM) {
+    if flags & (core::STREAM_START | core::STREAM_MIDSTREAM)
+        == (core::STREAM_START | core::STREAM_MIDSTREAM)
+    {
         state.tc_gap = true;
     }
     if !stream_slice.is_gap() {
@@ -1007,14 +1163,16 @@ unsafe extern "C" fn parse_response(
     AppLayerResult::err()
 }
 
-extern "C" fn state_new(_orig_state: *mut std::os::raw::c_void, _orig_proto: AppProto) -> *mut std::os::raw::c_void {
+extern "C" fn state_new(
+    _orig_state: *mut std::os::raw::c_void, _orig_proto: AppProto,
+) -> *mut std::os::raw::c_void {
     let state = DCERPCState::new();
     let boxed = Box::new(state);
     return Box::into_raw(boxed) as *mut _;
 }
 
 extern "C" fn state_free(state: *mut std::os::raw::c_void) {
-    std::mem::drop(unsafe { Box::from_raw(state as *mut DCERPCState)} );
+    std::mem::drop(unsafe { Box::from_raw(state as *mut DCERPCState) });
 }
 
 unsafe extern "C" fn state_transaction_free(state: *mut std::os::raw::c_void, tx_id: u64) {
@@ -1023,7 +1181,7 @@ unsafe extern "C" fn state_transaction_free(state: *mut std::os::raw::c_void, tx
     dce_state.free_tx(tx_id);
 }
 
- unsafe extern "C" fn get_tx(
+unsafe extern "C" fn get_tx(
     vtx: *mut std::os::raw::c_void, tx_id: u64,
 ) -> *mut std::os::raw::c_void {
     let dce_state = cast_pointer!(vtx, DCERPCState);
@@ -1038,8 +1196,9 @@ unsafe extern "C" fn get_tx_cnt(vtx: *mut std::os::raw::c_void) -> u64 {
     dce_state.tx_id
 }
 
-pub(super) unsafe extern "C" fn get_alstate_progress(tx: *mut std::os::raw::c_void, direction: u8
-                                                 )-> std::os::raw::c_int {
+pub(super) unsafe extern "C" fn get_alstate_progress(
+    tx: *mut std::os::raw::c_void, direction: u8,
+) -> std::os::raw::c_int {
     let tx = cast_pointer!(tx, DCERPCTransaction);
     if direction == u8::from(Direction::ToServer) && tx.req_done {
         SCLogDebug!("tx {} TOSERVER progress 1 => {:?}", tx.call_id, tx);
@@ -1053,30 +1212,10 @@ pub(super) unsafe extern "C" fn get_alstate_progress(tx: *mut std::os::raw::c_vo
 }
 
 unsafe extern "C" fn get_tx_data(
-    tx: *mut std::os::raw::c_void)
-    -> *mut suricata_sys::sys::AppLayerTxData
-{
+    tx: *mut std::os::raw::c_void,
+) -> *mut suricata_sys::sys::AppLayerTxData {
     let tx = cast_pointer!(tx, DCERPCTransaction);
     return &mut tx.tx_data.0;
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn SCDcerpcGetStubData(
-    tx: &mut DCERPCTransaction, buf: *mut *const u8, len: *mut u32, endianness: *mut u8, dir: u8,
-) {
-    match dir.into() {
-        Direction::ToServer => {
-            *len = tx.stub_data_buffer_ts.len() as u32;
-            *buf = tx.stub_data_buffer_ts.as_ptr();
-            SCLogDebug!("DCERPC Request stub buffer: Setting buffer to: {:?}", *buf);
-        }
-        Direction::ToClient => {
-            *len = tx.stub_data_buffer_tc.len() as u32;
-            *buf = tx.stub_data_buffer_tc.as_ptr();
-            SCLogDebug!("DCERPC Response stub buffer: Setting buffer to: {:?}", *buf);
-        }
-    }
-    *endianness = tx.get_endianness();
 }
 
 /// Probe input to see if it looks like DCERPC.
@@ -1084,26 +1223,26 @@ fn probe(input: &[u8]) -> (bool, bool) {
     match parser::parse_dcerpc_header(input) {
         Ok((_, hdr)) => {
             let is_request = hdr.hdrtype == 0x00 || hdr.hdrtype == 0x0e;
-            let is_dcerpc = hdr.rpc_vers == 0x05 &&
-                hdr.rpc_vers_minor == 0x00 &&
-                hdr.packed_drep[0] & 0xee == 0 &&
-                hdr.packed_drep[1] <= 3;
+            let is_dcerpc = hdr.rpc_vers == 0x05
+                && hdr.rpc_vers_minor == 0x00
+                && hdr.packed_drep[0] & 0xee == 0
+                && hdr.packed_drep[1] <= 3;
             return (is_dcerpc, is_request);
-        },
+        }
         Err(_) => (false, false),
     }
 }
 
-unsafe extern "C" fn probe_tcp(_f: *const Flow, direction: u8, input: *const u8,
-                                      len: u32, rdir: *mut u8) -> AppProto
-{
+unsafe extern "C" fn probe_tcp(
+    _f: *const Flow, direction: u8, input: *const u8, len: u32, rdir: *mut u8,
+) -> AppProto {
     SCLogDebug!("Probing packet for DCERPC");
     if len == 0 || input.is_null() {
         return core::ALPROTO_UNKNOWN;
     }
     let slice: &[u8] = std::slice::from_raw_parts(input as *mut u8, len as usize);
     //is_incomplete is checked by caller
-    let (is_dcerpc, is_request, ) = probe(slice);
+    let (is_dcerpc, is_request) = probe(slice);
     if is_dcerpc {
         let dir = if is_request {
             Direction::ToServer
@@ -1120,15 +1259,33 @@ unsafe extern "C" fn probe_tcp(_f: *const Flow, direction: u8, input: *const u8,
 
 fn register_pattern_probe() -> i8 {
     unsafe {
-        if SCAppLayerProtoDetectPMRegisterPatternCSwPP(IPPROTO_TCP, ALPROTO_DCERPC,
-                                                     b"|05 00|\0".as_ptr() as *const std::os::raw::c_char, 2, 0,
-                                                     Direction::ToServer.into(), Some(probe_tcp), 0, 0) < 0 {
+        if SCAppLayerProtoDetectPMRegisterPatternCSwPP(
+            IPPROTO_TCP,
+            ALPROTO_DCERPC,
+            b"|05 00|\0".as_ptr() as *const std::os::raw::c_char,
+            2,
+            0,
+            Direction::ToServer.into(),
+            Some(probe_tcp),
+            DCERPC_HDR_LEN,
+            DCERPC_HDR_LEN,
+        ) < 0
+        {
             SCLogDebug!("TOSERVER => SCAppLayerProtoDetectPMRegisterPatternCSwPP FAILED");
             return -1;
         }
-        if SCAppLayerProtoDetectPMRegisterPatternCSwPP(IPPROTO_TCP, ALPROTO_DCERPC,
-                                                     b"|05 00|\0".as_ptr() as *const std::os::raw::c_char, 2, 0,
-                                                     Direction::ToClient.into(), Some(probe_tcp), 0, 0) < 0 {
+        if SCAppLayerProtoDetectPMRegisterPatternCSwPP(
+            IPPROTO_TCP,
+            ALPROTO_DCERPC,
+            b"|05 00|\0".as_ptr() as *const std::os::raw::c_char,
+            2,
+            0,
+            Direction::ToClient.into(),
+            Some(probe_tcp),
+            DCERPC_HDR_LEN,
+            DCERPC_HDR_LEN,
+        ) < 0
+        {
             SCLogDebug!("TOCLIENT => SCAppLayerProtoDetectPMRegisterPatternCSwPP FAILED");
             return -1;
         }
@@ -1163,7 +1320,7 @@ pub unsafe extern "C" fn SCRegisterDcerpcParser() {
         tx_comp_st_tc: 1,
         tx_get_progress: get_alstate_progress,
         get_eventinfo: None,
-        get_eventinfo_byid : None,
+        get_eventinfo_byid: None,
         localstorage_new: None,
         localstorage_free: None,
         get_tx_files: None,
@@ -1180,21 +1337,13 @@ pub unsafe extern "C" fn SCRegisterDcerpcParser() {
 
     let ip_proto_str = CString::new("tcp").unwrap();
 
-    if SCAppLayerProtoDetectConfProtoDetectionEnabled(
-        ip_proto_str.as_ptr(),
-        parser.name,
-    ) != 0
-    {
+    if SCAppLayerProtoDetectConfProtoDetectionEnabled(ip_proto_str.as_ptr(), parser.name) != 0 {
         let alproto = applayer_register_protocol_detection(&parser, 1);
         ALPROTO_DCERPC = alproto;
         if register_pattern_probe() < 0 {
             return;
         }
-        if SCAppLayerParserConfParserEnabled(
-            ip_proto_str.as_ptr(),
-            parser.name,
-        ) != 0
-        {
+        if SCAppLayerParserConfParserEnabled(ip_proto_str.as_ptr(), parser.name) != 0 {
             let _ = AppLayerRegisterParser(&parser, alproto);
         }
         if let Some(val) = conf_get("app-layer.protocols.dcerpc.max-tx") {
@@ -1227,11 +1376,11 @@ pub unsafe extern "C" fn SCRegisterDcerpcParser() {
 
 #[cfg(test)]
 mod tests {
+    use super::parser;
     use crate::applayer::{AppLayerResult, AppLayerResultRust, StreamSlice, StreamSliceRust};
     use crate::core::*;
     use crate::dcerpc::dcerpc::DCERPCState;
     use crate::direction::Direction;
-    use super::parser;
     use std::cmp;
 
     #[test]
@@ -1472,14 +1621,20 @@ mod tests {
         let mut dcerpc_state = DCERPCState::new();
         let hdr = parser::parse_dcerpc_header(bind).unwrap().1;
         assert_eq!(1068, dcerpc_state.process_bind_pdu(&bind[16..], &hdr));
-        assert_eq!(604, dcerpc_state.process_bindack_pdu(bindack));
-        if let Some(back) = dcerpc_state.bindack {
-            assert_eq!(1, back.accepted_uuid_list.len());
-            assert_eq!(
-                vec!(57, 25, 40, 106, 177, 12, 17, 208, 155, 168, 0, 192, 79, 217, 46, 245),
-                back.accepted_uuid_list[0].uuid
-            );
-            assert_eq!(11, back.accepted_uuid_list[0].internal_id);
+        assert_eq!(604, dcerpc_state.process_bindack_pdu(bindack, hdr.call_id));
+        assert_eq!(24, dcerpc_state.interface_uuids.len());
+        for i in 0..24 {
+            assert!(dcerpc_state.interface_uuids[i].acked);
+            if i == 11 {
+                assert_eq!(
+                    vec!(57, 25, 40, 106, 177, 12, 17, 208, 155, 168, 0, 192, 79, 217, 46, 245),
+                    dcerpc_state.interface_uuids[11].uuid
+                );
+                assert_eq!(11, dcerpc_state.interface_uuids[11].internal_id);
+                assert_eq!(0, dcerpc_state.interface_uuids[11].result);
+            } else {
+                assert_ne!(0, dcerpc_state.interface_uuids[i].result);
+            }
         }
     }
 
@@ -1569,7 +1724,7 @@ mod tests {
     #[test]
     pub fn test_parse_dcerpc() {
         let request: &[u8] = &[
-            0x05, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+            0x05, 0x00, 0x00, 0x03, 0x10, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0xe8, 0x03, 0x00, 0x00, 0x0b, 0x00, 0x09, 0x00, 0x45, 0x00, 0x2c, 0x00,
             0x4d, 0x00, 0x73, 0x00, 0x53, 0x00, 0x59, 0x00, 0x2a, 0x00, 0x4a, 0x00, 0x7a, 0x00,
             0x3e, 0x00, 0x58, 0x00, 0x21, 0x00, 0x4a, 0x00, 0x30, 0x00, 0x41, 0x00, 0x4b, 0x00,
@@ -1647,7 +1802,10 @@ mod tests {
         let mut dcerpc_state = DCERPCState::new();
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(request, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(request, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
         let tx = &dcerpc_state.transactions[0];
         assert_eq!(11, tx.ctxid);
@@ -1678,11 +1836,17 @@ mod tests {
         let mut dcerpc_state = DCERPCState::new();
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bind1, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bind1, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
         assert_eq!(
             AppLayerResult::ok(), // TODO ASK if this is correct?
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bind2, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bind2, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
     }
 
@@ -1705,21 +1869,22 @@ mod tests {
         ];
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bindbuf, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bindbuf, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
-        if let Some(ref bind) = dcerpc_state.bind {
-            let bind_uuid = &bind.uuid_list[0].uuid;
-            assert_eq!(1, bind.uuid_list.len());
-            assert_eq!(
-                cmp::Ordering::Equal,
-                bind_uuid
-                    .iter()
-                    .zip(expected_uuid)
-                    .map(|(x, y)| x.cmp(y))
-                    .find(|&ord| ord != cmp::Ordering::Equal)
-                    .unwrap_or_else(|| bind_uuid.len().cmp(&expected_uuid.len()))
-            );
-        }
+        assert_eq!(1, dcerpc_state.interface_uuids.len());
+        let bind_uuid = &dcerpc_state.interface_uuids[0].uuid;
+        assert_eq!(
+            cmp::Ordering::Equal,
+            bind_uuid
+                .iter()
+                .zip(expected_uuid)
+                .map(|(x, y)| x.cmp(y))
+                .find(|&ord| ord != cmp::Ordering::Equal)
+                .unwrap_or_else(|| bind_uuid.len().cmp(&expected_uuid.len()))
+        );
     }
 
     #[test]
@@ -1969,43 +2134,55 @@ mod tests {
         ];
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bind1, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bind1, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bind_ack1, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bind_ack1, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
-        if let Some(ref back) = dcerpc_state.bindack {
-            assert_eq!(1, back.accepted_uuid_list.len());
-            assert_eq!(12, back.accepted_uuid_list[0].ctxid);
-            assert_eq!(expected_uuid1, back.accepted_uuid_list[0].uuid);
-        }
+        assert_eq!(13, dcerpc_state.interface_uuids.len());
+        assert_eq!(12, dcerpc_state.interface_uuids[12].ctxid);
+        assert_eq!(expected_uuid1, dcerpc_state.interface_uuids[12].uuid);
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bind2, STREAM_TOSERVER, 0), Direction::ToServer)
-        );
-        assert_eq!(
-            AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bind_ack2, STREAM_TOSERVER, 0), Direction::ToServer)
-        );
-        if let Some(ref back) = dcerpc_state.bindack {
-            assert_eq!(1, back.accepted_uuid_list.len());
-            assert_eq!(15, back.accepted_uuid_list[0].ctxid);
-            assert_eq!(expected_uuid2, back.accepted_uuid_list[0].uuid);
-        }
-        assert_eq!(
-            AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bind3, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bind2, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bind_ack3, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bind_ack2, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
-        if let Some(ref back) = dcerpc_state.bindack {
-            assert_eq!(1, back.accepted_uuid_list.len());
-            assert_eq!(11, back.accepted_uuid_list[0].ctxid);
-            assert_eq!(expected_uuid3, back.accepted_uuid_list[0].uuid);
-        }
+        assert_eq!(16, dcerpc_state.interface_uuids.len());
+        assert_eq!(15, dcerpc_state.interface_uuids[15].ctxid);
+        assert_eq!(expected_uuid2, dcerpc_state.interface_uuids[15].uuid);
+        assert_eq!(
+            AppLayerResult::ok(),
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bind3, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
+        );
+        assert_eq!(
+            AppLayerResult::ok(),
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bind_ack3, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
+        );
+        assert_eq!(16, dcerpc_state.interface_uuids.len());
+        assert_eq!(11, dcerpc_state.interface_uuids[11].ctxid);
+        assert_eq!(expected_uuid3, dcerpc_state.interface_uuids[11].uuid);
     }
 
     #[test]
@@ -2051,29 +2228,37 @@ mod tests {
         ];
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bind, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bind, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(bindack, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(bindack, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
-        if let Some(ref back) = dcerpc_state.bindack {
-            assert_eq!(1, back.accepted_uuid_list.len());
-            assert_eq!(0, back.accepted_uuid_list[0].ctxid);
-            assert_eq!(expected_uuid1, back.accepted_uuid_list[0].uuid);
-        }
+        assert_eq!(1, dcerpc_state.interface_uuids.len());
+        assert_eq!(0, dcerpc_state.interface_uuids[0].ctxid);
+        assert_eq!(expected_uuid1, dcerpc_state.interface_uuids[0].uuid);
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(alter_context, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(alter_context, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
         assert_eq!(
             AppLayerResult::ok(),
-            dcerpc_state.handle_input_data(StreamSlice::from_slice(alter_context_resp, STREAM_TOSERVER, 0), Direction::ToServer)
+            dcerpc_state.handle_input_data(
+                StreamSlice::from_slice(alter_context_resp, STREAM_TOSERVER, 0),
+                Direction::ToServer
+            )
         );
-        if let Some(ref back) = dcerpc_state.bindack {
-            assert_eq!(1, back.accepted_uuid_list.len());
-            assert_eq!(1, back.accepted_uuid_list[0].ctxid);
-            assert_eq!(expected_uuid2, back.accepted_uuid_list[0].uuid);
-        }
+        assert_eq!(2, dcerpc_state.interface_uuids.len());
+        assert_eq!(1, dcerpc_state.interface_uuids[1].ctxid);
+        assert_eq!(expected_uuid2, dcerpc_state.interface_uuids[1].uuid);
     }
 }

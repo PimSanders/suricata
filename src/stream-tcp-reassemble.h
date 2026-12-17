@@ -75,6 +75,8 @@ typedef struct TcpReassemblyThreadCtx_ {
     StatsCounterId counter_tcp_stream_depth;
     /** count number of streams with a unrecoverable stream gap (missing pkts) */
     StatsCounterId counter_tcp_reass_gap;
+    /** inserts refused because the per stream region limit was reached */
+    StatsCounterId counter_tcp_reass_region_cap;
 
     /** count packet data overlaps */
     StatsCounterId counter_tcp_reass_overlap;
@@ -106,6 +108,7 @@ int StreamTcpReassembleAppLayer (ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
 void StreamTcpCreateTestPacket(uint8_t *, uint8_t, uint8_t, uint8_t);
 
 void StreamTcpSetSessionNoReassemblyFlag(TcpSession *, char);
+void StreamTcpRegionSizePolicy(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx, Packet *p);
 void StreamTcpSetSessionBypassFlag(TcpSession *);
 void StreamTcpSetDisableRawReassemblyFlag(TcpSession *, char);
 
@@ -114,7 +117,7 @@ void StreamTcpSetOSPolicy(TcpStream *, Packet *);
 int StreamTcpReassembleHandleSegmentHandleData(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
         TcpSession *ssn, TcpStream *stream, Packet *p);
 int StreamTcpReassembleInsertSegment(ThreadVars *, TcpReassemblyThreadCtx *, TcpStream *,
-        TcpSegment *, Packet *, uint8_t *pkt_data, uint16_t pkt_datalen);
+        TcpSegment *, Packet *, const PktStreamMap *map);
 TcpSegment *StreamTcpGetSegment(ThreadVars *, TcpReassemblyThreadCtx *);
 
 void StreamTcpReturnStreamSegments(TcpStream *);
@@ -150,9 +153,7 @@ static inline bool STREAM_LASTACK_GT_BASESEQ(const TcpStream *stream)
         return false;
 #endif
     }
-    if (SEQ_GT(stream->last_ack, stream->base_seq))
-        return true;
-    return false;
+    return SEQ_GT(stream->last_ack, stream->base_seq);
 }
 
 uint32_t StreamDataAvailableForProtoDetect(TcpStream *stream);

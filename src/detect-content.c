@@ -41,7 +41,6 @@
 #include "flow-var.h"
 #include "detect-flow.h"
 #include "app-layer.h"
-#include "util-unittest.h"
 #include "util-print.h"
 #include "util-debug.h"
 #include "util-spm.h"
@@ -515,6 +514,15 @@ static void PropagateLimits(Signature *s, SigMatch *sm_head)
                     has_active_depth_chain = false;
                     continue;
                 }
+                if (cd->flags & (DETECT_CONTENT_OFFSET_VAR | DETECT_CONTENT_DEPTH_VAR |
+                                        DETECT_CONTENT_DISTANCE_VAR | DETECT_CONTENT_WITHIN_VAR)) {
+                    // offset/depth hold byte_values indexes, not byte counts
+                    offset = depth = 0;
+                    offset_plus_pat = (cd->flags & DETECT_CONTENT_NEGATED) ? 0 : cd->content_len;
+                    has_active_depth_chain = false;
+                    continue;
+                }
+
                 if (sm->prev == NULL) {
                     if (cd->distance >= 0 && cd->distance <= (int32_t)USHRT_MAX &&
                             cd->within >= 0 && cd->within <= (int32_t)USHRT_MAX) {
@@ -699,11 +707,13 @@ static void PropagateLimits(Signature *s, SigMatch *sm_head)
             switch (sm->type) {
                 case DETECT_CONTENT: {
                     DetectContentData *cd = (DetectContentData *)sm->ctx;
-                    if (cd->depth == 0)
-                        cd->depth = ends_with_depth;
-                    cd->depth = MIN(ends_with_depth, cd->depth);
-                    if (cd->depth)
-                        cd->flags |= DETECT_CONTENT_DEPTH;
+                    if ((cd->flags & DETECT_CONTENT_DEPTH_VAR) == 0) {
+                        if (cd->depth == 0)
+                            cd->depth = ends_with_depth;
+                        cd->depth = MIN(ends_with_depth, cd->depth);
+                        if (cd->depth)
+                            cd->flags |= DETECT_CONTENT_DEPTH;
+                    }
                     break;
                 }
             }

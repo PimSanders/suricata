@@ -28,6 +28,7 @@
 #include "util-path.h"
 
 #ifdef OS_WIN32
+#include "win32-misc.h"
 #define DIRECTORY_SEPARATOR '\\'
 #else
 #define DIRECTORY_SEPARATOR '/'
@@ -183,10 +184,7 @@ int SCCreateDirectoryTree(const char *path, const bool final)
 bool SCPathExists(const char *path)
 {
     struct stat sb;
-    if (stat(path, &sb) == 0) {
-        return true;
-    }
-    return false;
+    return stat(path, &sb) == 0;
 }
 
 /**
@@ -199,7 +197,7 @@ bool SCPathExists(const char *path)
  */
 bool SCIsRegularDirectory(const struct dirent *const dir_entry)
 {
-#ifndef OS_WIN32
+#if !defined(OS_WIN32) && !defined(__sun)
     if ((dir_entry->d_type == DT_DIR) &&
         (strcmp(dir_entry->d_name, ".") != 0) &&
         (strcmp(dir_entry->d_name, "..") != 0)) {
@@ -217,7 +215,7 @@ bool SCIsRegularDirectory(const struct dirent *const dir_entry)
  */
 bool SCIsRegularFile(const struct dirent *const dir_entry)
 {
-#ifndef OS_WIN32
+#if defined(DT_REG)
     return dir_entry->d_type == DT_REG;
 #endif
     return false;
@@ -251,7 +249,7 @@ const char *SCBasename(const char *path)
     if (!path || strlen(path) == 0)
         return NULL;
 
-    char *final = strrchr(path, DIRECTORY_SEPARATOR);
+    const char *final = strrchr(path, DIRECTORY_SEPARATOR);
     if (!final)
         return path;
 
@@ -271,11 +269,37 @@ const char *SCBasename(const char *path)
 bool SCPathContainsTraversal(const char *path)
 {
 #ifdef OS_WIN32
-    const char *pattern = "..\\";
+    /* Win32 treats '/' and '\\' as equivalent directory separators */
+    return strstr(path, "../") != NULL || strstr(path, "..\\") != NULL;
 #else
-    const char *pattern = "../";
+    return strstr(path, "../") != NULL;
 #endif
-    return strstr(path, pattern) != NULL;
+}
+
+/**
+ * \brief Open a text log file for append or truncate.
+ *
+ * On Windows, allows the file to be renamed or deleted while open so that
+ * external tools can rotate it. Only modes "a" and "w" are supported on
+ * all platforms; other modes fail with errno set to EINVAL.
+ *
+ * \param path The file path to open
+ * \param mode "a" to append or "w" to truncate
+ * \retval FILE* on success
+ * \retval NULL on error with errno set
+ */
+FILE *SCFopenLogFile(const char *path, const char *mode)
+{
+    if (strcmp(mode, "a") != 0 && strcmp(mode, "w") != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+#ifdef OS_WIN32
+    return SCWin32Fopen(path, mode);
+#else
+    return fopen(path, mode);
+#endif
 }
 
 /**

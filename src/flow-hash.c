@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2024 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -41,7 +41,6 @@
 #include "flow-callbacks.h"
 #include "app-layer-parser.h"
 
-#include "util-time.h"
 #include "util-debug.h"
 #include "util-device-private.h"
 
@@ -88,12 +87,15 @@ typedef struct FlowHashKey4_ {
     union {
         struct {
             uint32_t addrs[2];
-            uint16_t ports[2];
+            union {
+                uint16_t ports[2];
+                uint32_t esp_spi;
+            };
             uint8_t proto; /**< u8 so proto and recur and livedev add up to u32 */
             uint8_t recur;
             uint16_t livedev;
             uint16_t vlan_id[VLAN_MAX_LAYERS];
-            uint16_t pad[1];
+            uint16_t tunnel_id;
         };
         const uint32_t u32[6];
     };
@@ -103,24 +105,56 @@ typedef struct FlowHashKey6_ {
     union {
         struct {
             uint32_t src[4], dst[4];
-            uint16_t ports[2];
+            union {
+                uint16_t ports[2];
+                uint32_t esp_spi;
+            };
             uint8_t proto; /**< u8 so proto and recur and livedev add up to u32 */
             uint8_t recur;
             uint16_t livedev;
             uint16_t vlan_id[VLAN_MAX_LAYERS];
-            uint16_t pad[1];
+            uint16_t tunnel_id;
         };
         const uint32_t u32[12];
     };
 } FlowHashKey6;
 
+static inline void FlowHashIp4Fill(FlowHashKey4 *fhk, const Packet *p)
+{
+    fhk->proto = p->proto;
+    /* g_recurlvl_mask sets the recursion_level to 0 if
+     * decoder.recursion-level.use-for-tracking is disabled.
+     */
+    fhk->recur = (uint8_t)p->recursion_level & g_recurlvl_mask;
+    /* g_livedev_mask sets the livedev ids to 0 if livedev.use-for-tracking
+     * is disabled. */
+    uint16_t devid = p->livedev_id;
+    fhk->livedev = devid & g_livedev_mask;
+    /* g_vlan_mask sets the vlan_ids to 0 if vlan.use-for-tracking
+     * is disabled. */
+    fhk->vlan_id[0] = p->vlan_id[0] & g_vlan_mask;
+    fhk->vlan_id[1] = p->vlan_id[1] & g_vlan_mask;
+    fhk->vlan_id[2] = p->vlan_id[2] & g_vlan_mask;
+    fhk->tunnel_id = p->tunnel_id;
+}
+
+static inline void FlowHashIp6Fill(FlowHashKey6 *fhk, const Packet *p)
+{
+    fhk->proto = p->proto;
+    fhk->recur = (uint8_t)p->recursion_level & g_recurlvl_mask;
+    uint16_t devid = p->livedev_id;
+    fhk->livedev = devid & g_livedev_mask;
+    fhk->vlan_id[0] = p->vlan_id[0] & g_vlan_mask;
+    fhk->vlan_id[1] = p->vlan_id[1] & g_vlan_mask;
+    fhk->vlan_id[2] = p->vlan_id[2] & g_vlan_mask;
+    fhk->tunnel_id = p->tunnel_id;
+}
+
 uint32_t FlowGetIpPairProtoHash(const Packet *p)
 {
     uint32_t hash = 0;
     if (PacketIsIPv4(p)) {
-        FlowHashKey4 fhk = {
-            .pad[0] = 0,
-        };
+        FlowHashKey4 fhk = {};
 
         int ai = (p->src.addr_data32[0] > p->dst.addr_data32[0]);
         fhk.addrs[1 - ai] = p->src.addr_data32[0];
@@ -129,22 +163,11 @@ uint32_t FlowGetIpPairProtoHash(const Packet *p)
         fhk.ports[0] = 0xfedc;
         fhk.ports[1] = 0xba98;
 
-        fhk.proto = (uint8_t)p->proto;
-        /* g_recurlvl_mask sets the recursion_level to 0 if
-         * decoder.recursion-level.use-for-tracking is disabled.
-         */
-        fhk.recur = (uint8_t)p->recursion_level & g_recurlvl_mask;
-        /* g_vlan_mask sets the vlan_ids to 0 if vlan.use-for-tracking
-         * is disabled. */
-        fhk.vlan_id[0] = p->vlan_id[0] & g_vlan_mask;
-        fhk.vlan_id[1] = p->vlan_id[1] & g_vlan_mask;
-        fhk.vlan_id[2] = p->vlan_id[2] & g_vlan_mask;
+        FlowHashIp4Fill(&fhk, p);
 
         hash = hashword(fhk.u32, ARRAY_SIZE(fhk.u32), flow_config.hash_rand);
     } else if (PacketIsIPv6(p)) {
-        FlowHashKey6 fhk = {
-            .pad[0] = 0,
-        };
+        FlowHashKey6 fhk = {};
         if (FlowHashRawAddressIPv6GtU32(p->src.addr_data32, p->dst.addr_data32)) {
             fhk.src[0] = p->src.addr_data32[0];
             fhk.src[1] = p->src.addr_data32[1];
@@ -167,11 +190,8 @@ uint32_t FlowGetIpPairProtoHash(const Packet *p)
 
         fhk.ports[0] = 0xfedc;
         fhk.ports[1] = 0xba98;
-        fhk.proto = (uint8_t)p->proto;
-        fhk.recur = (uint8_t)p->recursion_level & g_recurlvl_mask;
-        fhk.vlan_id[0] = p->vlan_id[0] & g_vlan_mask;
-        fhk.vlan_id[1] = p->vlan_id[1] & g_vlan_mask;
-        fhk.vlan_id[2] = p->vlan_id[2] & g_vlan_mask;
+
+        FlowHashIp6Fill(&fhk, p);
 
         hash = hashword(fhk.u32, ARRAY_SIZE(fhk.u32), flow_config.hash_rand);
     }
@@ -197,7 +217,7 @@ static inline uint32_t FlowGetHash(const Packet *p)
 
     if (PacketIsIPv4(p)) {
         if (PacketIsTCP(p) || PacketIsUDP(p)) {
-            FlowHashKey4 fhk = { .pad[0] = 0 };
+            FlowHashKey4 fhk = {};
 
             int ai = (p->src.addr_data32[0] > p->dst.addr_data32[0]);
             fhk.addrs[1-ai] = p->src.addr_data32[0];
@@ -207,27 +227,14 @@ static inline uint32_t FlowGetHash(const Packet *p)
             fhk.ports[1-pi] = p->sp;
             fhk.ports[pi] = p->dp;
 
-            fhk.proto = p->proto;
-            /* g_recurlvl_mask sets the recursion_level to 0 if
-             * decoder.recursion-level.use-for-tracking is disabled.
-             */
-            fhk.recur = p->recursion_level & g_recurlvl_mask;
-            /* g_livedev_mask sets the livedev ids to 0 if livedev.use-for-tracking
-             * is disabled. */
-            uint16_t devid = p->livedev ? p->livedev->id : 0;
-            fhk.livedev = devid & g_livedev_mask;
-            /* g_vlan_mask sets the vlan_ids to 0 if vlan.use-for-tracking
-             * is disabled. */
-            fhk.vlan_id[0] = p->vlan_id[0] & g_vlan_mask;
-            fhk.vlan_id[1] = p->vlan_id[1] & g_vlan_mask;
-            fhk.vlan_id[2] = p->vlan_id[2] & g_vlan_mask;
+            FlowHashIp4Fill(&fhk, p);
 
             hash = hashword(fhk.u32, ARRAY_SIZE(fhk.u32), flow_config.hash_rand);
 
         } else if (ICMPV4_DEST_UNREACH_IS_VALID(p)) {
             uint32_t psrc = IPV4_GET_RAW_IPSRC_U32(PacketGetICMPv4EmbIPv4(p));
             uint32_t pdst = IPV4_GET_RAW_IPDST_U32(PacketGetICMPv4EmbIPv4(p));
-            FlowHashKey4 fhk = { .pad[0] = 0 };
+            FlowHashKey4 fhk = {};
 
             const int ai = (psrc > pdst);
             fhk.addrs[1-ai] = psrc;
@@ -237,35 +244,28 @@ static inline uint32_t FlowGetHash(const Packet *p)
             fhk.ports[1 - pi] = p->l4.vars.icmpv4.emb_sport;
             fhk.ports[pi] = p->l4.vars.icmpv4.emb_dport;
 
+            FlowHashIp4Fill(&fhk, p);
             fhk.proto = ICMPV4_GET_EMB_PROTO(p);
-            fhk.recur = p->recursion_level & g_recurlvl_mask;
-            uint16_t devid = p->livedev ? p->livedev->id : 0;
-            fhk.livedev = devid & g_livedev_mask;
-            fhk.vlan_id[0] = p->vlan_id[0] & g_vlan_mask;
-            fhk.vlan_id[1] = p->vlan_id[1] & g_vlan_mask;
-            fhk.vlan_id[2] = p->vlan_id[2] & g_vlan_mask;
 
             hash = hashword(fhk.u32, ARRAY_SIZE(fhk.u32), flow_config.hash_rand);
 
         } else {
-            FlowHashKey4 fhk = { .pad[0] = 0 };
+            FlowHashKey4 fhk = {};
             const int ai = (p->src.addr_data32[0] > p->dst.addr_data32[0]);
             fhk.addrs[1-ai] = p->src.addr_data32[0];
             fhk.addrs[ai] = p->dst.addr_data32[0];
-            fhk.ports[0] = 0xfeed;
-            fhk.ports[1] = 0xbeef;
-            fhk.proto = p->proto;
-            fhk.recur = p->recursion_level & g_recurlvl_mask;
-            uint16_t devid = p->livedev ? p->livedev->id : 0;
-            fhk.livedev = devid & g_livedev_mask;
-            fhk.vlan_id[0] = p->vlan_id[0] & g_vlan_mask;
-            fhk.vlan_id[1] = p->vlan_id[1] & g_vlan_mask;
-            fhk.vlan_id[2] = p->vlan_id[2] & g_vlan_mask;
+            if (PacketIsESP(p)) {
+                fhk.esp_spi = ESP_GET_SPI(PacketGetESP(p));
+            } else {
+                fhk.ports[0] = 0xfeed;
+                fhk.ports[1] = 0xbeef;
+            }
+            FlowHashIp4Fill(&fhk, p);
 
             hash = hashword(fhk.u32, ARRAY_SIZE(fhk.u32), flow_config.hash_rand);
         }
     } else if (PacketIsIPv6(p)) {
-        FlowHashKey6 fhk = { .pad[0] = 0 };
+        FlowHashKey6 fhk = {};
         if (FlowHashRawAddressIPv6GtU32(p->src.addr_data32, p->dst.addr_data32)) {
             fhk.src[0] = p->src.addr_data32[0];
             fhk.src[1] = p->src.addr_data32[1];
@@ -287,15 +287,13 @@ static inline uint32_t FlowGetHash(const Packet *p)
         }
 
         const int pi = (p->sp > p->dp);
-        fhk.ports[1-pi] = p->sp;
-        fhk.ports[pi] = p->dp;
-        fhk.proto = p->proto;
-        fhk.recur = p->recursion_level & g_recurlvl_mask;
-        uint16_t devid = p->livedev ? p->livedev->id : 0;
-        fhk.livedev = devid & g_livedev_mask;
-        fhk.vlan_id[0] = p->vlan_id[0] & g_vlan_mask;
-        fhk.vlan_id[1] = p->vlan_id[1] & g_vlan_mask;
-        fhk.vlan_id[2] = p->vlan_id[2] & g_vlan_mask;
+        if (PacketIsESP(p)) {
+            fhk.esp_spi = ESP_GET_SPI(PacketGetESP(p));
+        } else {
+            fhk.ports[1 - pi] = p->sp;
+            fhk.ports[pi] = p->dp;
+        }
+        FlowHashIp6Fill(&fhk, p);
 
         hash = hashword(fhk.u32, ARRAY_SIZE(fhk.u32), flow_config.hash_rand);
     }
@@ -316,9 +314,7 @@ uint32_t FlowKeyGetHash(FlowKey *fk)
     uint32_t hash = 0;
 
     if (fk->src.family == AF_INET) {
-        FlowHashKey4 fhk = {
-            .pad[0] = 0,
-        };
+        FlowHashKey4 fhk = {};
         int ai = (fk->src.address.address_un_data32[0] > fk->dst.address.address_un_data32[0]);
         fhk.addrs[1-ai] = fk->src.address.address_un_data32[0];
         fhk.addrs[ai] = fk->dst.address.address_un_data32[0];
@@ -333,12 +329,11 @@ uint32_t FlowKeyGetHash(FlowKey *fk)
         fhk.vlan_id[0] = fk->vlan_id[0] & g_vlan_mask;
         fhk.vlan_id[1] = fk->vlan_id[1] & g_vlan_mask;
         fhk.vlan_id[2] = fk->vlan_id[2] & g_vlan_mask;
+        fhk.tunnel_id = fk->tunnel_id;
 
         hash = hashword(fhk.u32, ARRAY_SIZE(fhk.u32), flow_config.hash_rand);
     } else {
-        FlowHashKey6 fhk = {
-            .pad[0] = 0,
-        };
+        FlowHashKey6 fhk = {};
         if (FlowHashRawAddressIPv6GtU32(fk->src.address.address_un_data32,
                     fk->dst.address.address_un_data32)) {
             fhk.src[0] = fk->src.address.address_un_data32[0];
@@ -369,6 +364,7 @@ uint32_t FlowKeyGetHash(FlowKey *fk)
         fhk.vlan_id[0] = fk->vlan_id[0] & g_vlan_mask;
         fhk.vlan_id[1] = fk->vlan_id[1] & g_vlan_mask;
         fhk.vlan_id[2] = fk->vlan_id[2] & g_vlan_mask;
+        fhk.tunnel_id = fk->tunnel_id;
 
         hash = hashword(fhk.u32, ARRAY_SIZE(fhk.u32), flow_config.hash_rand);
     }
@@ -403,11 +399,15 @@ static inline bool CmpVlanIds(
            ((vlan_id1[2] ^ vlan_id2[2]) & g_vlan_mask) == 0;
 }
 
-static inline bool CmpLiveDevIds(const LiveDevice *livedev, const uint16_t id)
+static inline bool CmpLiveDevIds(const uint16_t id1, const uint16_t id2)
 {
-    uint16_t devid = livedev ? livedev->id : 0;
-    return (((devid ^ id) & g_livedev_mask) == 0);
+    return (((id1 ^ id2) & g_livedev_mask) == 0);
 }
+
+#define CmpFlowMisc(x, y)                                                                          \
+    (((x)->proto == (y)->proto) &&                                                                 \
+            ((x)->recursion_level == (y)->recursion_level || g_recurlvl_mask == 0) &&              \
+            CmpVlanIds((x)->vlan_id, (y)->vlan_id) && ((x)->tunnel_id == (y)->tunnel_id))
 
 /* Since two or more flows can have the same hash key, we need to compare
  * the flow with the current packet or flow key. */
@@ -418,9 +418,8 @@ static inline bool CmpFlowPacket(const Flow *f, const Packet *p)
     const uint32_t *p_src = p->src.address.address_un_data32;
     const uint32_t *p_dst = p->dst.address.address_un_data32;
     return CmpAddrsAndPorts(f_src, f_dst, f->sp, f->dp, p_src, p_dst, p->sp, p->dp) &&
-           f->proto == p->proto &&
-           (f->recursion_level == p->recursion_level || g_recurlvl_mask == 0) &&
-           CmpVlanIds(f->vlan_id, p->vlan_id) && (f->livedev == p->livedev || g_livedev_mask == 0);
+           CmpFlowMisc(f, p) && (PacketIsIPv4(p) == FLOW_IS_IPV4(f)) &&
+           CmpLiveDevIds(p->livedev_id, f->livedev_id);
 }
 
 static inline bool CmpFlowKey(const Flow *f, const FlowKey *k)
@@ -430,9 +429,8 @@ static inline bool CmpFlowKey(const Flow *f, const FlowKey *k)
     const uint32_t *k_src = k->src.address.address_un_data32;
     const uint32_t *k_dst = k->dst.address.address_un_data32;
     return CmpAddrsAndPorts(f_src, f_dst, f->sp, f->dp, k_src, k_dst, k->sp, k->dp) &&
-           f->proto == k->proto &&
-           (f->recursion_level == k->recursion_level || g_recurlvl_mask == 0) &&
-           CmpVlanIds(f->vlan_id, k->vlan_id) && CmpLiveDevIds(f->livedev, k->livedev_id);
+           CmpFlowMisc(f, k) && ((k->src.family == AF_INET) == FLOW_IS_IPV4(f)) &&
+           CmpLiveDevIds(f->livedev_id, k->livedev_id);
 }
 
 static inline bool CmpAddrsAndICMPTypes(const uint32_t src1[4],
@@ -457,9 +455,7 @@ static inline bool CmpFlowICMPPacket(const Flow *f, const Packet *p)
     const uint32_t *p_dst = p->dst.address.address_un_data32;
     return CmpAddrsAndICMPTypes(f_src, f_dst, f->icmp_s.type, f->icmp_d.type, p_src, p_dst,
                    p->icmp_s.type, p->icmp_d.type) &&
-           f->proto == p->proto &&
-           (f->recursion_level == p->recursion_level || g_recurlvl_mask == 0) &&
-           CmpVlanIds(f->vlan_id, p->vlan_id) && (f->livedev == p->livedev || g_livedev_mask == 0);
+           CmpFlowMisc(f, p) && CmpLiveDevIds(p->livedev_id, f->livedev_id);
 }
 
 /**
@@ -481,10 +477,10 @@ static inline int FlowCompareICMPv4(Flow *f, const Packet *p)
         if ((f->src.addr_data32[0] == IPV4_GET_RAW_IPSRC_U32(PacketGetICMPv4EmbIPv4(p))) &&
                 (f->dst.addr_data32[0] == IPV4_GET_RAW_IPDST_U32(PacketGetICMPv4EmbIPv4(p))) &&
                 f->sp == p->l4.vars.icmpv4.emb_sport && f->dp == p->l4.vars.icmpv4.emb_dport &&
-                f->proto == ICMPV4_GET_EMB_PROTO(p) &&
+                f->proto == ICMPV4_GET_EMB_PROTO(p) && (PacketIsIPv4(p) == FLOW_IS_IPV4(f)) &&
                 (f->recursion_level == p->recursion_level || g_recurlvl_mask == 0) &&
-                CmpVlanIds(f->vlan_id, p->vlan_id) &&
-                (f->livedev == p->livedev || g_livedev_mask == 0)) {
+                CmpVlanIds(f->vlan_id, p->vlan_id) && f->tunnel_id == p->tunnel_id &&
+                CmpLiveDevIds(p->livedev_id, f->livedev_id)) {
             return 1;
 
         /* check the less likely case where the ICMP error was a response to
@@ -492,10 +488,10 @@ static inline int FlowCompareICMPv4(Flow *f, const Packet *p)
         } else if ((f->dst.addr_data32[0] == IPV4_GET_RAW_IPSRC_U32(PacketGetICMPv4EmbIPv4(p))) &&
                    (f->src.addr_data32[0] == IPV4_GET_RAW_IPDST_U32(PacketGetICMPv4EmbIPv4(p))) &&
                    f->dp == p->l4.vars.icmpv4.emb_sport && f->sp == p->l4.vars.icmpv4.emb_dport &&
-                   f->proto == ICMPV4_GET_EMB_PROTO(p) &&
+                   f->proto == ICMPV4_GET_EMB_PROTO(p) && (PacketIsIPv4(p) == FLOW_IS_IPV4(f)) &&
                    (f->recursion_level == p->recursion_level || g_recurlvl_mask == 0) &&
-                   CmpVlanIds(f->vlan_id, p->vlan_id) &&
-                   (f->livedev == p->livedev || g_livedev_mask == 0)) {
+                   CmpVlanIds(f->vlan_id, p->vlan_id) && f->tunnel_id == p->tunnel_id &&
+                   CmpLiveDevIds(p->livedev_id, f->livedev_id)) {
             return 1;
         }
 
@@ -524,10 +520,9 @@ static inline int FlowCompareESP(Flow *f, const Packet *p)
     const uint32_t *p_src = p->src.address.address_un_data32;
     const uint32_t *p_dst = p->dst.address.address_un_data32;
 
-    return CmpAddrs(f_src, p_src) && CmpAddrs(f_dst, p_dst) && f->proto == p->proto &&
-           (f->recursion_level == p->recursion_level || g_recurlvl_mask == 0) &&
-           CmpVlanIds(f->vlan_id, p->vlan_id) && f->esp.spi == ESP_GET_SPI(PacketGetESP(p)) &&
-           (f->livedev == p->livedev || g_livedev_mask == 0);
+    return CmpAddrs(f_src, p_src) && CmpAddrs(f_dst, p_dst) && CmpFlowMisc(f, p) &&
+           (PacketIsIPv4(p) == FLOW_IS_IPV4(f)) && f->esp.spi == ESP_GET_SPI(PacketGetESP(p)) &&
+           CmpLiveDevIds(p->livedev_id, f->livedev_id);
 }
 
 void FlowSetupPacket(Packet *p)
@@ -694,7 +689,7 @@ static inline void NoFlowHandleIPS(ThreadVars *tv, FlowLookupStruct *fls, Packet
 static Flow *FlowGetNew(ThreadVars *tv, FlowLookupStruct *fls, Packet *p)
 {
     const bool emerg = ((SC_ATOMIC_GET(flow_flags) & FLOW_EMERGENCY) != 0);
-#ifdef DEBUG
+#ifdef QA_SIMULATION
     if (g_eps_flow_memcap != UINT64_MAX && g_eps_flow_memcap == PcapPacketCntGet(p)) {
         NoFlowHandleIPS(tv, fls, p);
         StatsCounterIncr(&tv->stats, fls->dtv->counter_flow_memcap);
@@ -712,7 +707,7 @@ static Flow *FlowGetNew(ThreadVars *tv, FlowLookupStruct *fls, Packet *p)
     }
     if (f == NULL) {
         /* If we reached the max memcap, we get a used flow */
-        if (!(FLOW_CHECK_MEMCAP(sizeof(Flow) + FlowStorageSize()))) {
+        if (!(FLOW_CHECK_MEMCAP(sizeof(Flow) + SCFlowStorageSize()))) {
             /* declare state of emergency */
             if (!(SC_ATOMIC_GET(flow_flags) & FLOW_EMERGENCY)) {
                 SC_ATOMIC_OR(flow_flags, FLOW_EMERGENCY);
@@ -1115,7 +1110,7 @@ Flow *FlowGetFromFlowKey(FlowKey *key, struct timespec *ttime, const uint32_t ha
     }
     f->proto = key->proto;
     memcpy(&f->vlan_id[0], &key->vlan_id[0], sizeof(f->vlan_id));
-    ;
+    f->tunnel_id = key->tunnel_id;
     f->src.addr_data32[0] = key->src.addr_data32[0];
     f->src.addr_data32[1] = key->src.addr_data32[1];
     f->src.addr_data32[2] = key->src.addr_data32[2];

@@ -33,7 +33,6 @@
 #include "tm-threads.h"
 
 #include "util-print.h"
-#include "util-unittest.h"
 
 #include "util-debug.h"
 
@@ -45,7 +44,6 @@
 #include "util-buffer.h"
 #include "util-proto-name.h"
 #include "util-logopenfile.h"
-#include "util-time.h"
 
 #include "output-json.h"
 #include "output-json-smtp.h"
@@ -53,6 +51,10 @@
 
 static void EveSmtpDataLogger(void *state, void *vtx, SCJsonBuilder *js)
 {
+    if (state == NULL || vtx == NULL) {
+        return;
+    }
+
     SMTPTransaction *tx = vtx;
     SMTPString *rcptto_str;
     if (((SMTPState *)state)->helo) {

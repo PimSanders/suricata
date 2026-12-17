@@ -33,10 +33,8 @@
 #include "threads.h"
 #include "threadvars.h"
 #include "tm-threads.h"
-#include "tm-threads-common.h"
 
 #include "util-print.h"
-#include "util-unittest.h"
 
 #include "util-debug.h"
 #include "app-layer-parser.h"
@@ -51,6 +49,7 @@
 
 #include "output-json.h"
 #include "output-json-email-common.h"
+#include "flow.h"
 
 #define LOG_EMAIL_DEFAULT       0
 #define LOG_EMAIL_EXTENDED      (1<<0)
@@ -141,14 +140,13 @@ static bool EveEmailLogJsonData(
     MimeStateSMTP *mime_state;
 
     /* check if we have SMTP state or not */
-    AppProto proto = FlowGetAppProtocol(f);
+    AppProto proto = SCFlowGetAppProtocol(f);
     switch (proto) {
         case ALPROTO_SMTP:
             smtp_state = (SMTPState *)state;
             if (smtp_state == NULL) {
                 SCLogDebug("no smtp state, so no request logging");
-                SCJbFree(sjs);
-                SCReturnPtr(NULL, "SCJsonBuilder");
+                SCReturnBool(false);
             }
             SMTPTransaction *tx = vtx;
             mime_state = tx->mime_state;

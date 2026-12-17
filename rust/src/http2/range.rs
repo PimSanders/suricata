@@ -1,19 +1,19 @@
 /* Copyright (C) 2021 Open Information Security Foundation
-*
-* You can copy, redistribute or modify this Program under the terms of
-* the GNU General Public License version 2 as published by the Free
-* Software Foundation.
-*
-* This program is distributed in the hope that it will be useful,
-* but WITHOUT ANY WARRANTY; without even the implied warranty of
-* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-* GNU General Public License for more details.
-*
-* You should have received a copy of the GNU General Public License
-* version 2 along with this program; if not, write to the Free Software
-* Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
-* 02110-1301, USA.
-*/
+ *
+ * You can copy, redistribute or modify this Program under the terms of
+ * the GNU General Public License version 2 as published by the Free
+ * Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * version 2 along with this program; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
+ * 02110-1301, USA.
+ */
 
 use super::detect;
 use crate::core::SuricataFileContext;
@@ -123,12 +123,12 @@ pub unsafe extern "C" fn SCHttpParseContentRange(
 }
 
 fn http2_range_key_get(tx: &mut HTTP2Transaction) -> Result<(Vec<u8>, usize), ()> {
-    let hostv = detect::http2_frames_get_header_value_vec(tx, Direction::ToServer, ":authority")?;
+    let hostv = detect::http2_frames_get_header_first_value(tx, Direction::ToServer, ":authority")?;
     let mut hostv = &hostv[..];
     if let Some(p) = hostv.iter().position(|&x| x == b':') {
         hostv = &hostv[..p];
     }
-    let uriv = detect::http2_frames_get_header_value_vec(tx, Direction::ToServer, ":path")?;
+    let uriv = detect::http2_frames_get_header_first_value(tx, Direction::ToServer, ":path")?;
     let mut uriv = &uriv[..];
     if let Some(p) = uriv.iter().position(|&x| x == b'?') {
         uriv = &uriv[..p];

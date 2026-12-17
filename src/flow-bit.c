@@ -40,7 +40,6 @@
 #include "detect.h"
 #include "util-var.h"
 #include "util-debug.h"
-#include "util-unittest.h"
 
 /* get the flowbit with idx from the flow */
 static FlowBit *FlowBitGet(Flow *f, uint32_t idx)
@@ -99,21 +98,6 @@ int FlowBitSet(Flow *f, uint32_t idx)
 void FlowBitUnset(Flow *f, uint32_t idx)
 {
     FlowBitRemove(f, idx);
-}
-
-/**
- * \retval bool true if bit is set, false is unset
- */
-bool FlowBitToggle(Flow *f, uint32_t idx)
-{
-    FlowBit *fb = FlowBitGet(f, idx);
-    if (fb != NULL) {
-        FlowBitRemove(f, idx);
-        return false;
-    } else {
-        FlowBitAdd(f, idx);
-        return true;
-    }
 }
 
 int FlowBitIsset(Flow *f, uint32_t idx)

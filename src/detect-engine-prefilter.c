@@ -104,11 +104,26 @@ void DetectRunPrefilterTx(DetectEngineThreadCtx *det_ctx,
     /* reset rule store */
     det_ctx->pmq.rule_id_array_cnt = 0;
 
-    SCLogDebug("packet %" PRIu64 " tx %p progress %d tx->detect_progress %02x", PcapPacketCntGet(p),
-            tx->tx_ptr, tx->tx_progress, tx->detect_progress);
+    SCLogDebug("packet %" PRIu64 " tx %p id %" PRIu64 " progress %d tx->detect_progress %02x",
+            PcapPacketCntGet(p), tx->tx_ptr, tx->tx_id, tx->tx_progress, tx->detect_progress);
 
     PrefilterEngine *engine = sgh->tx_engines;
     do {
+        SCLogDebug("%" PRIu64 ": engine %p for %s progress %u  sub_state %u tx %u",
+                PcapPacketCntGet(p), engine, AppProtoToString(engine->alproto),
+                engine->ctx.app.tx_min_progress, engine->ctx.app.sub_state, tx->tx_type);
+
+        DEBUG_VALIDATE_BUG_ON(
+                AppLayerParserSupportsSubStates(engine->alproto) && engine->ctx.app.sub_state == 0);
+        DEBUG_VALIDATE_BUG_ON(!AppLayerParserSupportsSubStates(engine->alproto) &&
+                              engine->ctx.app.sub_state != 0);
+
+        if (engine->alproto != ALPROTO_UNKNOWN && engine->ctx.app.sub_state != tx->tx_type) {
+            SCLogDebug("%" PRIu64 ": engine %p sub_state %u mismatch with tx %u",
+                    PcapPacketCntGet(p), engine, engine->ctx.app.sub_state, tx->tx_type);
+            // not for the tx sub state
+            goto next;
+        }
         // based on flow alproto, and engine, we get right tx_ptr
         void *tx_ptr = DetectGetInnerTx(tx->tx_ptr, alproto, engine->alproto, flow_flags);
         if (tx_ptr == NULL) {
@@ -116,30 +131,33 @@ void DetectRunPrefilterTx(DetectEngineThreadCtx *det_ctx,
             goto next;
         }
 
-        if (engine->ctx.tx_min_progress != -1) {
+        if (engine->ctx.app.tx_min_progress != -1) {
+            DEBUG_VALIDATE_BUG_ON(engine->alproto == ALPROTO_UNKNOWN);
 #ifdef DEBUG
             const char *pname = AppLayerParserGetStateNameById(ipproto, engine->alproto,
-                    engine->ctx.tx_min_progress, flow_flags & (STREAM_TOSERVER | STREAM_TOCLIENT));
-            SCLogDebug("engine %p min_progress %d %s:%s", engine, engine->ctx.tx_min_progress,
+                    engine->ctx.app.tx_min_progress,
+                    flow_flags & (STREAM_TOSERVER | STREAM_TOCLIENT));
+            SCLogDebug("engine %p min_progress %d %s:%s", engine, engine->ctx.app.tx_min_progress,
                     AppProtoToString(engine->alproto), pname);
 #endif
             /* if engine needs tx state to be higher, break out. */
-            if (engine->ctx.tx_min_progress > tx->tx_progress)
+            if (engine->ctx.app.tx_min_progress > tx->tx_progress)
                 break;
-            if (tx->tx_progress > engine->ctx.tx_min_progress) {
-                SCLogDebug("tx->tx_progress %u > engine->ctx.tx_min_progress %d", tx->tx_progress,
-                        engine->ctx.tx_min_progress);
+            if (tx->tx_progress > engine->ctx.app.tx_min_progress) {
+                SCLogDebug("tx->tx_progress %u > engine->ctx.app.tx_min_progress %d",
+                        tx->tx_progress, engine->ctx.app.tx_min_progress);
 
                 /* if state value is at or beyond engine state, we can skip it. It means we ran at
-                 * least once already. */
-                if (tx->detect_progress > engine->ctx.tx_min_progress) {
+                 * least once already. A run-always engine (stateful keyword) is revisited on
+                 * every update, so detect_progress must not skip it. */
+                if (!engine->run_always && tx->detect_progress > engine->ctx.app.tx_min_progress) {
                     SCLogDebug("tx already marked progress as beyond engine: %u > %u",
-                            tx->detect_progress, engine->ctx.tx_min_progress);
+                            tx->detect_progress, engine->ctx.app.tx_min_progress);
                     goto next;
                 } else {
-                    SCLogDebug("tx->tx_progress %u > engine->ctx.tx_min_progress %d: "
+                    SCLogDebug("tx->tx_progress %u > engine->ctx.app.tx_min_progress %d: "
                                "tx->detect_progress %u",
-                            tx->tx_progress, engine->ctx.tx_min_progress, tx->detect_progress);
+                            tx->tx_progress, engine->ctx.app.tx_min_progress, tx->detect_progress);
                 }
             }
 #ifdef DEBUG
@@ -150,20 +168,30 @@ void DetectRunPrefilterTx(DetectEngineThreadCtx *det_ctx,
                     tx->tx_data_ptr, flow_flags);
             PREFILTER_PROFILING_END(det_ctx, engine->gid);
             SCLogDebug("engine %p min_progress %d %s:%s: results %u", engine,
-                    engine->ctx.tx_min_progress, AppProtoToString(engine->alproto), pname,
+                    engine->ctx.app.tx_min_progress, AppProtoToString(engine->alproto), pname,
                     det_ctx->pmq.rule_id_array_cnt - old);
 
-            if (tx->tx_progress > engine->ctx.tx_min_progress && engine->is_last_for_progress) {
+            if (tx->tx_progress > engine->ctx.app.tx_min_progress && engine->is_last_for_progress &&
+                    tx->tx_ptr == tx_ptr) {
                 /* track with an offset of one, so that tx->progress 0 complete is tracked
                  * as 1, progress 1 as 2, etc. This is to allow 0 to mean: nothing tracked, even
                  * though a parser may use 0 as a valid value. */
-                tx->detect_progress = engine->ctx.tx_min_progress + 1;
-                SCLogDebug("tx->tx_progress %d engine->ctx.tx_min_progress %d "
+                // tx->tx_ptr == tx_ptr ensures we do not use a dns engine progress
+                // to update a HTTP2 tx detect_progress in case of DOH2
+                //
+                // monotonic: a run-always engine at a lower progress is revisited
+                // after the tx moved on, and must not re-enable the engines it
+                // already completed
+                if (tx->detect_progress < engine->ctx.app.tx_min_progress + 1) {
+                    tx->detect_progress = engine->ctx.app.tx_min_progress + 1;
+                }
+                SCLogDebug("tx->tx_progress %d engine->ctx.app.tx_min_progress %d "
                            "engine->is_last_for_progress %d => tx->detect_progress updated to %02x",
-                        tx->tx_progress, engine->ctx.tx_min_progress, engine->is_last_for_progress,
-                        tx->detect_progress);
+                        tx->tx_progress, engine->ctx.app.tx_min_progress,
+                        engine->is_last_for_progress, tx->detect_progress);
             }
         } else {
+            DEBUG_VALIDATE_BUG_ON(engine->alproto != ALPROTO_UNKNOWN);
             PREFILTER_PROFILING_START(det_ctx);
             engine->cb.PrefilterTx(det_ctx, engine->pectx, p, p->flow, tx_ptr, tx->tx_id,
                     tx->tx_data_ptr, flow_flags);
@@ -314,6 +342,7 @@ int PrefilterAppendEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh, PrefilterP
 
     e->name = name;
     e->gid = PrefilterStoreGetId(de_ctx, e->name, e->Free);
+    SCLogDebug("sgh->init->pkt_engines %p", sgh->init->pkt_engines);
     return 0;
 }
 
@@ -349,10 +378,11 @@ int PrefilterAppendPayloadEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
     return 0;
 }
 
-int PrefilterAppendTxEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
-        PrefilterTxFn PrefilterTxFunc, AppProto alproto, int tx_min_progress, void *pectx,
-        void (*FreeFunc)(void *pectx), const char *name)
+int PrefilterAppendTxEngineSubState(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
+        PrefilterTxFn PrefilterTxFunc, AppProto alproto, uint8_t sub_state,
+        const int8_t tx_min_progress, void *pectx, void (*FreeFunc)(void *pectx), const char *name)
 {
+    BUG_ON(AppLayerParserSupportsSubStates(alproto) && sub_state == 0);
     if (sgh == NULL || PrefilterTxFunc == NULL || pectx == NULL)
         return -1;
 
@@ -364,9 +394,8 @@ int PrefilterAppendTxEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
     e->PrefilterTx = PrefilterTxFunc;
     e->pectx = pectx;
     e->alproto = alproto;
-    // TODO change function prototype ?
-    DEBUG_VALIDATE_BUG_ON(tx_min_progress > INT8_MAX);
-    e->tx_min_progress = (uint8_t)tx_min_progress;
+    e->tx_min_progress = tx_min_progress;
+    e->sub_state = sub_state;
     e->Free = FreeFunc;
 
     if (sgh->init->tx_engines == NULL) {
@@ -383,7 +412,16 @@ int PrefilterAppendTxEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
 
     e->name = name;
     e->gid = PrefilterStoreGetId(de_ctx, e->name, e->Free);
+    SCLogDebug("%s: sub_state %u", name, e->sub_state);
     return 0;
+}
+
+int PrefilterAppendTxEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
+        PrefilterTxFn PrefilterTxFunc, AppProto alproto, const int8_t tx_min_progress, void *pectx,
+        void (*FreeFunc)(void *pectx), const char *name)
+{
+    return PrefilterAppendTxEngineSubState(
+            de_ctx, sgh, PrefilterTxFunc, alproto, 0, tx_min_progress, pectx, FreeFunc, name);
 }
 
 int PrefilterAppendFrameEngine(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
@@ -518,14 +556,18 @@ static int PrefilterSetupRuleGroupSortHelper(const void *a, const void *b)
 {
     const PrefilterEngine *s0 = a;
     const PrefilterEngine *s1 = b;
-    if (s1->ctx.tx_min_progress == s0->ctx.tx_min_progress) {
-        if (s1->alproto == s0->alproto) {
-            return s0->local_id > s1->local_id ? 1 : -1;
+    if (s1->ctx.app.sub_state == s0->ctx.app.sub_state) {
+        if (s1->ctx.app.tx_min_progress == s0->ctx.app.tx_min_progress) {
+            if (s1->alproto == s0->alproto) {
+                return s0->local_id > s1->local_id ? 1 : -1;
+            } else {
+                return s0->alproto > s1->alproto ? 1 : -1;
+            }
         } else {
-            return s0->alproto > s1->alproto ? 1 : -1;
+            return s0->ctx.app.tx_min_progress > s1->ctx.app.tx_min_progress ? 1 : -1;
         }
     } else {
-        return s0->ctx.tx_min_progress > s1->ctx.tx_min_progress ? 1 : -1;
+        return s0->ctx.app.sub_state > s1->ctx.app.sub_state ? 1 : -1;
     }
 }
 
@@ -699,10 +741,15 @@ static void NonPFNamesFree(void *data)
 
 struct TxNonPFData {
     AppProto alproto;
+    uint8_t sub_state;
     int dir;      /**< 0: toserver, 1: toclient */
-    int progress; /**< progress state value to register at */
+    uint8_t progress; /**< progress state value to register at */
     int sig_list; /**< special handling: normally 0, but for special cases (app-layer-state,
                      app-layer-event) use the list id to create separate engines */
+    /** the buffer holds a stateful keyword: evaluate its engine on every tx
+     *  update (engine progress -1) so a provisional miss can be revisited as
+     *  the transaction advances. */
+    bool run_always;
     uint32_t sigs_cnt;
     struct PrefilterNonPFDataSig *sigs;
     const char *engine_name; /**< pointer to name owned by DetectEngineCtx::non_pf_engine_names */
@@ -711,15 +758,17 @@ struct TxNonPFData {
 static uint32_t TxNonPFHash(HashListTable *h, void *data, uint16_t _len)
 {
     struct TxNonPFData *d = data;
-    return (d->alproto + d->progress + d->dir + d->sig_list) % h->array_size;
+    return (d->alproto + d->sub_state + d->progress + d->dir + d->sig_list + d->run_always) %
+           h->array_size;
 }
 
 static char TxNonPFCompare(void *data1, uint16_t _len1, void *data2, uint16_t len2)
 {
     struct TxNonPFData *d1 = data1;
     struct TxNonPFData *d2 = data2;
-    return d1->alproto == d2->alproto && d1->progress == d2->progress && d1->dir == d2->dir &&
-           d1->sig_list == d2->sig_list;
+    return d1->alproto == d2->alproto && d1->sub_state == d2->sub_state &&
+           d1->progress == d2->progress && d1->dir == d2->dir && d1->sig_list == d2->sig_list &&
+           d1->run_always == d2->run_always;
 }
 
 static void TxNonPFFree(void *data)
@@ -730,16 +779,18 @@ static void TxNonPFFree(void *data)
 }
 
 static int TxNonPFAddSig(DetectEngineCtx *de_ctx, HashListTable *tx_engines_hash,
-        const AppProto alproto, const int dir, const int16_t progress, const int sig_list,
-        const char *name, const Signature *s)
+        const AppProto alproto, const uint8_t sub_state, const int dir, const uint8_t progress,
+        const int sig_list, const char *name, const Signature *s, const bool run_always)
 {
     const uint32_t max_sids = DetectEngineGetMaxSigId(de_ctx);
 
     struct TxNonPFData lookup = {
         .alproto = alproto,
+        .sub_state = sub_state,
         .dir = dir,
         .progress = progress,
         .sig_list = sig_list,
+        .run_always = run_always,
         .sigs_cnt = 0,
         .sigs = NULL,
         .engine_name = NULL,
@@ -768,9 +819,11 @@ static int TxNonPFAddSig(DetectEngineCtx *de_ctx, HashListTable *tx_engines_hash
         return -1;
     }
     add->dir = dir;
+    add->sub_state = sub_state;
     add->alproto = alproto;
     add->progress = progress;
     add->sig_list = sig_list;
+    add->run_always = run_always;
     add->sigs = SCCalloc(max_sids, sizeof(struct PrefilterNonPFDataSig));
     if (add->sigs == NULL) {
         SCFree(add);
@@ -782,8 +835,11 @@ static int TxNonPFAddSig(DetectEngineCtx *de_ctx, HashListTable *tx_engines_hash
     add->sigs_cnt++;
 
     char engine_name[128];
-    snprintf(engine_name, sizeof(engine_name), "%s:%s:non_pf:%s", AppProtoToString(alproto), name,
-            dir == 0 ? "toserver" : "toclient");
+    /* the id-to-name lookup can return null for a state id outside
+     * the protocol's table (e.g. the ssh completion state); a null
+     * %s argument is UB and would register a "(null)" engine name */
+    snprintf(engine_name, sizeof(engine_name), "%s:%s:non_pf:%s", AppProtoToString(alproto),
+            name ? name : "unknown", dir == 0 ? "toserver" : "toclient");
     char *engine_name_heap = SCStrdup(engine_name);
     if (engine_name_heap == NULL) {
         SCFree(add->sigs);
@@ -933,6 +989,31 @@ static int SetupNonPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
             continue; // done for this sig
         }
 
+        /* special case: insert sigs at hook before Signature::app_progress_hook for the HOOK_LTE
+         * case: we need a addition per hook to make sure that the sig is called when needed. For
+         * hook 0 it could have a preceding rule that makes sure this sig isn't triggered, but then
+         * for hook 1 we would need to be called. */
+        if (s->flags & SIG_FLAG_FW_HOOK_LTE) {
+            for (uint8_t state = 0; state < s->app_progress_hook; state++) {
+                SCLogDebug("handle HOOK %u LTE", state);
+                const int dir = (s->flags & SIG_FLAG_TOSERVER) ? 0 : 1;
+                const uint8_t sub_state = s->init_data->hook.t.app.sub_state;
+                const char *pname = DetectEngineAppHookToName(
+                        s->alproto, sub_state, state, dir == 0 ? STREAM_TOSERVER : STREAM_TOCLIENT);
+                if (pname == NULL) {
+                    goto error;
+                }
+                const uint8_t direction = dir == 0 ? STREAM_TOSERVER : STREAM_TOCLIENT;
+                const int sm_list =
+                        DetectEngineAppHookToSmlist(s->alproto, sub_state, state, direction);
+                if (TxNonPFAddSig(de_ctx, tx_engines_hash, s->alproto, sub_state, dir, state,
+                            sm_list, pname, s, false) != 0) {
+                    goto error;
+                }
+                tx_non_pf = true;
+            }
+        }
+
         for (uint32_t x = 0; x < s->init_data->buffer_index; x++) {
             const int list_id = s->init_data->buffers[x].id;
             const DetectBufferType *buf = DetectEngineBufferTypeGetById(de_ctx, list_id);
@@ -975,6 +1056,13 @@ static int SetupNonPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
                             AppProtoToString(app->alproto), app->sm_list,
                             s->flags & (SIG_FLAG_TOSERVER | SIG_FLAG_TOCLIENT));
 
+                    /* extra strict alproto check for SIGNATURE_HOOK_TYPE_APP,
+                     * just like with mpm and per rule app engine. */
+                    if (s->init_data->hook.type == SIGNATURE_HOOK_TYPE_APP) {
+                        if (!AppProtoEqualsStrict(s->alproto, app->alproto))
+                            continue;
+                    }
+
                     /* skip if:
                      * - not in our dir
                      * - not our list
@@ -989,12 +1077,22 @@ static int SetupNonPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
                     int sig_list = 0;
                     if (list_id == app_state_list_id)
                         sig_list = app_state_list_id;
-                    if (TxNonPFAddSig(de_ctx, tx_engines_hash, app->alproto, app->dir,
-                                app->progress, sig_list, buf->name, s) != 0) {
+                    /* buffers marked run-always (stateful keywords) must be
+                     * revisited as the tx advances. */
+                    const bool run_always = buf != NULL && buf->run_always;
+                    const uint8_t sub_state = app->sub_state;
+                    if (TxNonPFAddSig(de_ctx, tx_engines_hash, app->alproto, sub_state, app->dir,
+                                app->progress, sig_list, buf->name, s, run_always) != 0) {
                         goto error;
                     }
                     tx_non_pf = true;
                 }
+            }
+            if (frame_non_pf) {
+                // we found a frame, do not look for other buffers
+                // which may include the same frame + transform
+                // but we only want 1 per signature
+                break;
             }
         }
         /* handle hook only rules */
@@ -1004,9 +1102,10 @@ static int SetupNonPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
                     s->alproto, s->init_data->hook.t.app.app_progress,
                     dir == 0 ? STREAM_TOSERVER : STREAM_TOCLIENT);
 
-            if (TxNonPFAddSig(de_ctx, tx_engines_hash, s->alproto, dir,
-                        (int16_t)s->init_data->hook.t.app.app_progress, s->init_data->hook.sm_list,
-                        pname, s) != 0) {
+            uint8_t sub_state = s->init_data->hook.t.app.sub_state;
+            if (TxNonPFAddSig(de_ctx, tx_engines_hash, s->alproto, sub_state, dir,
+                        s->init_data->hook.t.app.app_progress, s->init_data->hook.sm_list, pname, s,
+                        false) != 0) {
                 goto error;
             }
             tx_non_pf = true;
@@ -1064,6 +1163,7 @@ static int SetupNonPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
                 pkt_mask = s->mask;
                 pkt_mask_init = true;
             }
+            SCLogDebug("s->id %u added", s->id);
         }
     }
 
@@ -1081,10 +1181,13 @@ static int SetupNonPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
             continue;
         }
 
-        /* register special progress value to indicate we need to run it all the time */
-        int engine_progress = t->progress;
+        DEBUG_VALIDATE_BUG_ON(t->progress > INT8_MAX);
+        int8_t engine_progress = (int8_t)t->progress;
         if (t->sig_list == app_state_list_id) {
-            SCLogDebug("engine %s for state list", t->engine_name);
+            /* app-layer-state engines use the -1 "run every update" sentinel;
+             * they are proto-agnostic (ALPROTO_UNKNOWN), which that path
+             * requires. */
+            SCLogDebug("engine %s for state list, run always", t->engine_name);
             engine_progress = -1;
         }
 
@@ -1096,16 +1199,26 @@ static int SetupNonPrefilter(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
         for (uint32_t i = 0; i < t->sigs_cnt; i++) {
             data->array[i] = t->sigs[i].sid;
         }
-        if (PrefilterAppendTxEngine(de_ctx, sgh, PrefilterTxNonPF, t->alproto, engine_progress,
-                    (void *)data, PrefilterNonPFDataFree, t->engine_name) < 0) {
+        if (PrefilterAppendTxEngineSubState(de_ctx, sgh, PrefilterTxNonPF, t->alproto, t->sub_state,
+                    engine_progress, (void *)data, PrefilterNonPFDataFree, t->engine_name) < 0) {
             SCFree(data);
             goto error;
+        }
+        if (t->run_always) {
+            /* A stateful keyword must be revisited as the tx advances. Keep
+             * its real progress (so the progress bookkeeping runs and the
+             * proto-agnostic -1 invariant holds) and carry an explicit flag. */
+            PrefilterEngineList *tail = sgh->init->tx_engines;
+            while (tail->next != NULL)
+                tail = tail->next;
+            tail->run_always = true;
         }
     }
     HashListTableFree(tx_engines_hash);
     tx_engines_hash = NULL;
 
     if (pkt_non_pf_array_size) {
+        SCLogDebug("pkt_non_pf_array_size %u", pkt_non_pf_array_size);
         struct PrefilterNonPFData *data =
                 SCCalloc(1, sizeof(*data) + pkt_non_pf_array_size * sizeof(data->array[0]));
         if (data == NULL)
@@ -1199,10 +1312,12 @@ int PrefilterSetupRuleGroup(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
      * match arrays */
     PrefilterEngineList *el;
     if (sgh->init->pkt_engines != NULL) {
+        SCLogDebug("for %p we have %p", sgh, sgh->init->pkt_engines);
         uint32_t cnt = 0;
         for (el = sgh->init->pkt_engines ; el != NULL; el = el->next) {
             cnt++;
         }
+        SCLogDebug("cnt %u", cnt);
         sgh->pkt_engines = SCMallocAligned(cnt * sizeof(PrefilterEngine), CLS);
         if (sgh->pkt_engines == NULL) {
             return -1;
@@ -1272,7 +1387,9 @@ int PrefilterSetupRuleGroup(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
         for (el = sgh->init->tx_engines ; el != NULL; el = el->next) {
             e->local_id = local_id++;
             e->alproto = el->alproto;
-            e->ctx.tx_min_progress = el->tx_min_progress;
+            e->ctx.app.tx_min_progress = el->tx_min_progress;
+            e->ctx.app.sub_state = el->sub_state;
+            e->run_always = el->run_always;
             e->cb.PrefilterTx = el->PrefilterTx;
             e->pectx = el->pectx;
             el->pectx = NULL; // e now owns the ctx
@@ -1287,45 +1404,58 @@ int PrefilterSetupRuleGroup(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
         sgh->tx_engines[local_id - 1].is_last_for_progress = true;
 
         PrefilterEngine *engine;
-
         /* per alproto to set is_last_for_progress per alproto because the inspect
          * loop skips over engines that are not the correct alproto */
         for (AppProto a = ALPROTO_FAILED + 1; a < g_alproto_max; a++) {
-            int last_tx_progress = 0;
-            bool last_tx_progress_set = false;
-            PrefilterEngine *prev_engine = NULL;
-            engine = sgh->tx_engines;
-            do {
-                if (engine->ctx.tx_min_progress != -1)
-                    BUG_ON(engine->ctx.tx_min_progress < last_tx_progress);
-                if (engine->alproto == a) {
-                    if (last_tx_progress_set && engine->ctx.tx_min_progress > last_tx_progress) {
-                        if (prev_engine) {
-                            prev_engine->is_last_for_progress = true;
-                        }
-                    }
+            /* loop over sub-states. Protocols not supporting sub-states
+             * will just use 0. */
+            const uint8_t max_sub_state = AppLayerParserGetMaxSubState(a);
+            for (uint8_t sub = 0; sub <= max_sub_state; sub++) {
+                int last_tx_progress = 0;
+                bool last_tx_progress_set = false;
+                PrefilterEngine *prev_engine = NULL;
+                engine = sgh->tx_engines;
+                do {
+                    if (engine->ctx.app.sub_state == sub) {
+                        if (engine->ctx.app.tx_min_progress != -1)
+                            BUG_ON(engine->ctx.app.tx_min_progress < last_tx_progress);
+                        if (engine->alproto == a) {
+                            if (last_tx_progress_set &&
+                                    engine->ctx.app.tx_min_progress > last_tx_progress) {
+                                if (prev_engine) {
+                                    prev_engine->is_last_for_progress = true;
+                                }
+                            }
 
-                    last_tx_progress_set = true;
-                    prev_engine = engine;
-                } else {
-                    if (prev_engine) {
-                        prev_engine->is_last_for_progress = true;
+                            last_tx_progress_set = true;
+                            prev_engine = engine;
+                            if (!engine->is_last) {
+                                PrefilterEngine *next_engine = engine + 1;
+                                engine->is_last_for_progress =
+                                        (next_engine->ctx.app.sub_state != sub);
+                            }
+
+                        } else {
+                            if (prev_engine) {
+                                prev_engine->is_last_for_progress = true;
+                            }
+                        }
+                        last_tx_progress = engine->ctx.app.tx_min_progress;
                     }
-                }
-                last_tx_progress = engine->ctx.tx_min_progress;
-                if (engine->is_last)
-                    break;
-                engine++;
-            } while (1);
+                    if (engine->is_last)
+                        break;
+                    engine++;
+                } while (1);
+            }
         }
 #ifdef DEBUG
         SCLogDebug("sgh %p", sgh);
         engine = sgh->tx_engines;
         do {
-            SCLogDebug("engine: gid %u alproto %s tx_min_progress %d is_last %s "
+            SCLogDebug("engine: gid %u alproto %s sub_state %u tx_min_progress %d is_last %s "
                        "is_last_for_progress %s",
-                    engine->gid, AppProtoToString(engine->alproto), engine->ctx.tx_min_progress,
-                    engine->is_last ? "true" : "false",
+                    engine->gid, AppProtoToString(engine->alproto), engine->ctx.app.sub_state,
+                    engine->ctx.app.tx_min_progress, engine->is_last ? "true" : "false",
                     engine->is_last_for_progress ? "true" : "false");
             if (engine->is_last)
                 break;
@@ -1586,9 +1716,10 @@ int PrefilterGenericMpmRegister(DetectEngineCtx *de_ctx, SigGroupHead *sgh, MpmC
     pectx->mpm_ctx = mpm_ctx;
     pectx->transforms = &mpm_reg->transforms;
 
-    int r = PrefilterAppendTxEngine(de_ctx, sgh, PrefilterMpm,
-        mpm_reg->app_v2.alproto, mpm_reg->app_v2.tx_min_progress,
-        pectx, PrefilterGenericMpmFree, mpm_reg->pname);
+    SCLogDebug("mpm_reg %s sub_state %u", mpm_reg->name, mpm_reg->app_v2.sub_state);
+    int r = PrefilterAppendTxEngineSubState(de_ctx, sgh, PrefilterMpm, mpm_reg->app_v2.alproto,
+            mpm_reg->app_v2.sub_state, mpm_reg->app_v2.tx_min_progress, pectx,
+            PrefilterGenericMpmFree, mpm_reg->pname);
     if (r != 0) {
         SCFree(pectx);
     }
@@ -1607,8 +1738,10 @@ int PrefilterSingleMpmRegister(DetectEngineCtx *de_ctx, SigGroupHead *sgh, MpmCt
     pectx->mpm_ctx = mpm_ctx;
     pectx->transforms = &mpm_reg->transforms;
 
-    int r = PrefilterAppendTxEngine(de_ctx, sgh, PrefilterMpmTxSingle, mpm_reg->app_v2.alproto,
-            mpm_reg->app_v2.tx_min_progress, pectx, PrefilterGenericMpmFree, mpm_reg->pname);
+    SCLogDebug("mpm_reg %s sub_state %u", mpm_reg->name, mpm_reg->app_v2.sub_state);
+    int r = PrefilterAppendTxEngineSubState(de_ctx, sgh, PrefilterMpmTxSingle,
+            mpm_reg->app_v2.alproto, mpm_reg->app_v2.sub_state, mpm_reg->app_v2.tx_min_progress,
+            pectx, PrefilterGenericMpmFree, mpm_reg->pname);
     if (r != 0) {
         SCFree(pectx);
     }
@@ -1660,8 +1793,10 @@ int PrefilterMultiGenericMpmRegister(DetectEngineCtx *de_ctx, SigGroupHead *sgh,
     pectx->mpm_ctx = mpm_ctx;
     pectx->transforms = &mpm_reg->transforms;
 
-    int r = PrefilterAppendTxEngine(de_ctx, sgh, PrefilterMultiMpm, mpm_reg->app_v2.alproto,
-            mpm_reg->app_v2.tx_min_progress, pectx, PrefilterMultiGenericMpmFree, mpm_reg->pname);
+    SCLogDebug("mpm_reg %s sub_state %u", mpm_reg->name, mpm_reg->app_v2.sub_state);
+    int r = PrefilterAppendTxEngineSubState(de_ctx, sgh, PrefilterMultiMpm, mpm_reg->app_v2.alproto,
+            mpm_reg->app_v2.sub_state, mpm_reg->app_v2.tx_min_progress, pectx,
+            PrefilterMultiGenericMpmFree, mpm_reg->pname);
     if (r != 0) {
         SCFree(pectx);
     }

@@ -44,7 +44,6 @@
 #include "detect-engine.h"
 #include "detect-parse.h"
 #include "detect-engine-state.h"
-#include "detect-engine-dcepayload.h"
 #include "detect-engine-build.h"
 
 #include "detect-flowvar.h"
@@ -58,7 +57,6 @@
 #include "app-layer-protos.h"
 #include "app-layer-htp.h"
 
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 #include "util-profiling.h"
 

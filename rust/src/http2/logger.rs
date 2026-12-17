@@ -15,13 +15,12 @@
  * 02110-1301, USA.
  */
 
-use super::http2::{HTTP2Frame, HTTP2FrameTypeData, HTTP2Transaction};
+use super::http2::{HTTP2Frame, HTTP2FrameTypeData, HTTP2RepeatedHeaders, HTTP2Transaction};
 use super::parser;
 use crate::detect::EnumString;
 use crate::jsonbuilder::{JsonBuilder, JsonError};
 use std;
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::HashMap;
 
 #[derive(Hash, PartialEq, Eq, Debug)]
 enum HeaderName {
@@ -35,55 +34,54 @@ enum HeaderName {
 
 fn log_http2_headers<'a>(
     blocks: &'a [parser::HTTP2FrameHeaderBlock], js: &mut JsonBuilder,
-    common: &mut HashMap<HeaderName, &'a Vec<u8>>,
+    common: &mut HashMap<HeaderName, &'a [u8]>, repeated: &mut HTTP2RepeatedHeaders,
 ) -> Result<(), JsonError> {
-    let mut logged_headers = HashSet::new();
+    let mut has_auth = false;
     for block in blocks {
         // delay js.start_object() because we skip suplicate headers
-        match block.error {
-            parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSuccess => {
-                if Rc::strong_count(&block.name) > 2 {
-                    // more than one reference in headers table + current headers
-                    let ptr = Rc::as_ptr(&block.name) as usize;
-                    if !logged_headers.insert(ptr) {
-                        // only log once
-                        continue;
-                    }
+        match block {
+            parser::HTTP2FrameHeaderBlock::Value(_) => {
+                if repeated.add(block) {
+                    continue;
                 }
                 js.start_object()?;
-                js.set_string_from_bytes("name", &block.name)?;
-                js.set_string_from_bytes("value", &block.value)?;
-                if let Ok(name) = std::str::from_utf8(&block.name) {
+                js.set_string_from_bytes("name", block.name())?;
+                js.set_string_from_bytes("value", block.value())?;
+                if let Ok(name) = std::str::from_utf8(block.name()) {
                     match name.to_lowercase().as_ref() {
                         ":method" => {
-                            common.insert(HeaderName::Method, &block.value);
+                            common.insert(HeaderName::Method, block.value());
                         }
                         ":path" => {
-                            common.insert(HeaderName::Path, &block.value);
+                            common.insert(HeaderName::Path, block.value());
                         }
                         ":status" => {
-                            common.insert(HeaderName::Status, &block.value);
+                            common.insert(HeaderName::Status, block.value());
                         }
                         "user-agent" => {
-                            common.insert(HeaderName::UserAgent, &block.value);
+                            common.insert(HeaderName::UserAgent, block.value());
                         }
-                        "host" => {
-                            common.insert(HeaderName::Host, &block.value);
+                        ":authority" => {
+                            has_auth = true;
+                            common.insert(HeaderName::Host, block.value());
+                        }
+                        "host" if !has_auth => {
+                            common.insert(HeaderName::Host, block.value());
                         }
                         "content-length" => {
-                            common.insert(HeaderName::ContentLength, &block.value);
+                            common.insert(HeaderName::ContentLength, block.value());
                         }
                         _ => {}
                     }
                 }
             }
-            parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSizeUpdate => {
+            parser::HTTP2FrameHeaderBlock::SizeUpdate(size) => {
                 js.start_object()?;
-                js.set_uint("table_size_update", block.sizeupdate)?;
+                js.set_uint("table_size_update", *size)?;
             }
-            _ => {
+            parser::HTTP2FrameHeaderBlock::Error(error) => {
                 js.start_object()?;
-                js.set_string("error", &block.error.to_string())?;
+                js.set_string("error", &error.to_string())?;
             }
         }
         js.close()?;
@@ -92,22 +90,22 @@ fn log_http2_headers<'a>(
 }
 
 fn log_headers<'a>(
-    frames: &'a Vec<HTTP2Frame>, js: &mut JsonBuilder,
-    common: &mut HashMap<HeaderName, &'a Vec<u8>>,
+    frames: &'a Vec<HTTP2Frame>, js: &mut JsonBuilder, common: &mut HashMap<HeaderName, &'a [u8]>,
 ) -> Result<bool, JsonError> {
     let mut has_headers = false;
+    let mut repeated = HTTP2RepeatedHeaders::default();
     for frame in frames {
         match &frame.data {
             HTTP2FrameTypeData::HEADERS(hd) => {
-                log_http2_headers(&hd.blocks, js, common)?;
+                log_http2_headers(&hd.blocks, js, common, &mut repeated)?;
                 has_headers = true;
             }
             HTTP2FrameTypeData::PUSHPROMISE(hd) => {
-                log_http2_headers(&hd.blocks, js, common)?;
+                log_http2_headers(&hd.blocks, js, common, &mut repeated)?;
                 has_headers = true;
             }
             HTTP2FrameTypeData::CONTINUATION(hd) => {
-                log_http2_headers(&hd.blocks, js, common)?;
+                log_http2_headers(&hd.blocks, js, common, &mut repeated)?;
                 has_headers = true;
             }
             _ => {}
@@ -120,6 +118,11 @@ fn log_http2_frames(frames: &[HTTP2Frame], js: &mut JsonBuilder) -> Result<bool,
     let mut has_settings = false;
     for frame in frames {
         if let HTTP2FrameTypeData::SETTINGS(set) = &frame.data {
+            if set.is_empty() {
+                /* an empty SETTINGS frame (e.g. an ACK) has no entries and
+                 * must not open an empty settings array */
+                continue;
+            }
             if !has_settings {
                 js.open_array("settings")?;
                 has_settings = true;
@@ -128,7 +131,7 @@ fn log_http2_frames(frames: &[HTTP2Frame], js: &mut JsonBuilder) -> Result<bool,
                 js.start_object()?;
                 js.set_string(
                     "settings_id",
-                    &format!("SETTINGS{}", &e.id.to_string().to_uppercase()),
+                    &format!("SETTINGS{}", e.id.to_string().to_uppercase()),
                 )?;
                 js.set_uint("settings_value", e.value as u64)?;
                 js.close()?;
@@ -200,7 +203,7 @@ fn log_http2(tx: &HTTP2Transaction, js: &mut JsonBuilder) -> Result<bool, JsonEr
     js.open_object("http")?;
     js.set_string("version", "2")?;
 
-    let mut common: HashMap<HeaderName, &Vec<u8>> = HashMap::new();
+    let mut common: HashMap<HeaderName, &[u8]> = HashMap::new();
 
     let mut has_headers = false;
 

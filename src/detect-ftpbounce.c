@@ -36,7 +36,6 @@
 #include "app-layer.h"
 #include "app-layer-parser.h"
 #include "app-layer-ftp.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 #include "util-debug.h"
 #include "flow.h"
@@ -65,7 +64,7 @@ void DetectFtpbounceRegister(void)
     sigmatch_table[DETECT_FTPBOUNCE].Setup = DetectFtpbounceSetup;
     sigmatch_table[DETECT_FTPBOUNCE].AppLayerTxMatch = DetectFtpbounceALMatch;
     sigmatch_table[DETECT_FTPBOUNCE].url = "/rules/ftp-keywords.html#ftpbounce";
-    sigmatch_table[DETECT_FTPBOUNCE].flags = SIGMATCH_NOOPT;
+    sigmatch_table[DETECT_FTPBOUNCE].flags = SIGMATCH_NOOPT | SIGMATCH_SUPPORT_FIREWALL;
 
     g_ftp_request_list_id = DetectBufferTypeGetByName("ftp:request_complete:generic");
 }

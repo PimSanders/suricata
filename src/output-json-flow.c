@@ -34,7 +34,6 @@
 #include "tm-threads.h"
 
 #include "util-print.h"
-#include "util-unittest.h"
 
 #include "util-debug.h"
 
@@ -44,7 +43,6 @@
 #include "util-device-private.h"
 #include "util-proto-name.h"
 #include "util-logopenfile.h"
-#include "util-time.h"
 #include "output-json.h"
 #include "output-json-flow.h"
 
@@ -53,7 +51,7 @@
 #include "flow-storage.h"
 #include "util-exception-policy.h"
 
-static SCJsonBuilder *CreateEveHeaderFromFlow(const Flow *f)
+static SCJsonBuilder *CreateEveHeaderFromFlow(const Flow *f, OutputJsonCommonSettings *cfg)
 {
     char timebuf[64];
     char srcip[46] = {0}, dstip[46] = {0};
@@ -73,8 +71,10 @@ static SCJsonBuilder *CreateEveHeaderFromFlow(const Flow *f)
             PrintInet(AF_INET, (const void *)&(f->src.addr_data32[0]), srcip, sizeof(srcip));
             PrintInet(AF_INET, (const void *)&(f->dst.addr_data32[0]), dstip, sizeof(dstip));
         } else if (FLOW_IS_IPV6(f)) {
-            PrintInet(AF_INET6, (const void *)&(f->src.address), srcip, sizeof(srcip));
-            PrintInet(AF_INET6, (const void *)&(f->dst.address), dstip, sizeof(dstip));
+            PrintInetIPv6(
+                    (const void *)&(f->src.address), srcip, sizeof(srcip), cfg->compress_ipv6);
+            PrintInetIPv6(
+                    (const void *)&(f->dst.address), dstip, sizeof(dstip), cfg->compress_ipv6);
         }
         sp = f->sp;
         dp = f->dp;
@@ -83,8 +83,10 @@ static SCJsonBuilder *CreateEveHeaderFromFlow(const Flow *f)
             PrintInet(AF_INET, (const void *)&(f->dst.addr_data32[0]), srcip, sizeof(srcip));
             PrintInet(AF_INET, (const void *)&(f->src.addr_data32[0]), dstip, sizeof(dstip));
         } else if (FLOW_IS_IPV6(f)) {
-            PrintInet(AF_INET6, (const void *)&(f->dst.address), srcip, sizeof(srcip));
-            PrintInet(AF_INET6, (const void *)&(f->src.address), dstip, sizeof(dstip));
+            PrintInetIPv6(
+                    (const void *)&(f->dst.address), srcip, sizeof(srcip), cfg->compress_ipv6);
+            PrintInetIPv6(
+                    (const void *)&(f->src.address), dstip, sizeof(dstip), cfg->compress_ipv6);
         }
         sp = f->dp;
         dp = f->sp;
@@ -102,8 +104,9 @@ static SCJsonBuilder *CreateEveHeaderFromFlow(const Flow *f)
 #endif
 
     /* input interface */
-    if (f->livedev) {
-        SCJbSetString(jb, "in_iface", f->livedev->dev);
+    LiveDevice *dev = LiveDeviceGetById(f->livedev_id);
+    if (dev) {
+        SCJbSetString(jb, "in_iface", dev->dev);
     }
 
     JB_SET_STRING(jb, "event_type", "flow");
@@ -150,6 +153,9 @@ static SCJsonBuilder *CreateEveHeaderFromFlow(const Flow *f)
         SCJbSetUint(jb, "ip_v", 6);
     }
 
+    if (f->tunnel_id > 0 && f->tunnel_id != PKT_TUNNEL_UNKNOWN) {
+        SCJbSetUint(jb, "tunnel_id", f->tunnel_id);
+    }
     if (SCProtoNameValid(f->proto)) {
         SCJbSetString(jb, "proto", known_proto[f->proto]);
     } else {
@@ -197,7 +203,7 @@ void EveAddAppProto(Flow *f, SCJsonBuilder *js)
 
 void EveAddFlow(Flow *f, SCJsonBuilder *js)
 {
-    FlowBypassInfo *fc = FlowGetStorageById(f, GetFlowBypassInfoID());
+    FlowBypassInfo *fc = SCFlowGetStorageById(f, GetFlowBypassInfoID());
     if (fc) {
         SCJbSetUint(js, "pkts_toserver", f->todstpktcnt + fc->todstpktcnt);
         SCJbSetUint(js, "pkts_toclient", f->tosrcpktcnt + fc->tosrcpktcnt);
@@ -410,8 +416,8 @@ static void EveFlowLogJSON(OutputJsonThreadCtx *aft, SCJsonBuilder *jb, Flow *f)
                 JB_SET_TRUE(jb, "ts_gap");
             }
 
-            SCJbSetUint(jb, "ts_max_regions", ssn->client.sb.max_regions);
-            SCJbSetUint(jb, "tc_max_regions", ssn->server.sb.max_regions);
+            SCJbSetUint(jb, "ts_max_regions", ssn->max_regions.client);
+            SCJbSetUint(jb, "tc_max_regions", ssn->max_regions.server);
 
             if (ssn->urg_offset_ts)
                 SCJbSetUint(jb, "ts_urgent_oob_data", ssn->urg_offset_ts);
@@ -432,7 +438,7 @@ static int JsonFlowLogger(ThreadVars *tv, void *thread_data, Flow *f)
     /* reset */
     MemBufferReset(thread->buffer);
 
-    SCJsonBuilder *jb = CreateEveHeaderFromFlow(f);
+    SCJsonBuilder *jb = CreateEveHeaderFromFlow(f, &thread->ctx->cfg);
     if (unlikely(jb == NULL)) {
         SCReturnInt(TM_ECODE_OK);
     }

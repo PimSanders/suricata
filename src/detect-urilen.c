@@ -27,7 +27,6 @@
 #include "app-layer.h"
 #include "app-layer-protos.h"
 #include "app-layer-htp.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 
 #include "detect.h"
@@ -69,6 +68,7 @@ void DetectUrilenRegister(void)
 #ifdef UNITTESTS
     sigmatch_table[DETECT_URILEN].RegisterTests = DetectUrilenRegisterTests;
 #endif
+    sigmatch_table[DETECT_URILEN].flags = SIGMATCH_SUPPORT_FIREWALL;
 
     g_http_uri_buffer_id = DetectBufferTypeRegister("http_uri");
     g_http_raw_uri_buffer_id = DetectBufferTypeRegister("http_raw_uri");
@@ -203,7 +203,8 @@ void DetectUrilenApplyToContent(Signature *s, int list)
                 continue;
             }
 
-            if (cd->depth == 0 || cd->depth > high) {
+            if ((cd->depth == 0 || cd->depth > high) &&
+                    (cd->flags & DETECT_CONTENT_DEPTH_VAR) == 0) {
                 cd->depth = high;
                 cd->flags |= DETECT_CONTENT_DEPTH;
                 SCLogDebug("updated %u, content %u to have depth %u "
@@ -229,7 +230,8 @@ bool DetectUrilenValidateContent(
                 continue;
             }
 
-            if (cd->depth && cd->depth < cd->content_len) {
+            if (cd->depth && (cd->flags & DETECT_CONTENT_DEPTH_VAR) == 0 &&
+                    cd->depth < cd->content_len) {
                 *sigerror = "depth or urilen smaller than content len";
                 SCLogError("depth or urilen %u smaller "
                            "than content len %u",

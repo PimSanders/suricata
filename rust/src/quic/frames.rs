@@ -25,7 +25,7 @@ use nom8::multi::{count, many0};
 use nom8::number::complete::{be_u16, be_u32, be_u8, le_u16, le_u32};
 use nom8::sequence::pair;
 use nom8::{IResult, Parser};
-use num::FromPrimitive;
+use num_traits::FromPrimitive;
 use std::fmt;
 use tls_parser::TlsMessage::Handshake;
 use tls_parser::TlsMessageHandshake::{ClientHello, ServerHello};
@@ -163,7 +163,7 @@ pub(crate) enum Frame {
     Unknown(Vec<u8>),
 }
 
-fn parse_padding_frame(input: &[u8]) -> IResult<&[u8], Frame, QuicError> {
+fn parse_padding_frame(input: &[u8]) -> (&[u8], Frame) {
     // nom take_while: cannot infer type for type parameter `Error` declared on the function `take_while`
     let mut offset = 0;
     while offset < input.len() {
@@ -172,7 +172,7 @@ fn parse_padding_frame(input: &[u8]) -> IResult<&[u8], Frame, QuicError> {
         }
         offset += 1;
     }
-    return Ok((&input[offset..], Frame::Padding));
+    (&input[offset..], Frame::Padding)
 }
 
 fn parse_ack_frame(input: &[u8]) -> IResult<&[u8], Frame, QuicError> {
@@ -323,7 +323,10 @@ fn parse_quic_handshake(msg: TlsMessage) -> Option<Frame> {
                 let mut ja3 = String::with_capacity(256);
                 ja3.push_str(&u16::from(ch.version).to_string());
                 ja3.push(',');
-                let mut hs = HandshakeParams { quic: true, ..Default::default() };
+                let mut hs = HandshakeParams {
+                    quic: true,
+                    ..Default::default()
+                };
                 let mut dash = false;
                 for c in &ch.ciphers {
                     if dash {
@@ -434,7 +437,8 @@ fn parse_crypto_stream(input: &[u8]) -> IResult<&[u8], Vec<TagValue>, QuicError>
     let (rest, num_entries) = le_u16(rest)?;
     let (rest, _padding) = take(2usize)(rest)?;
 
-    let (rest, tags_offset) = count(complete(parse_tag_and_offset), num_entries.into()).parse(rest)?;
+    let (rest, tags_offset) =
+        count(complete(parse_tag_and_offset), num_entries.into()).parse(rest)?;
 
     // Convert (Tag, Offset) to (Tag, Value)
     let mut tags = Vec::new();
@@ -536,7 +540,7 @@ impl Frame {
             parse_stream_frame(rest, frame_ty)?
         } else {
             match frame_ty {
-                0x00 => parse_padding_frame(rest)?,
+                0x00 => parse_padding_frame(rest),
                 0x01 => (rest, Frame::Ping),
                 0x02 => parse_ack_frame(rest)?,
                 0x03 => parse_ack3_frame(rest)?,
@@ -552,7 +556,8 @@ impl Frame {
     pub(crate) fn decode_frames<'a>(
         input: &'a [u8], past_frag: &'a [u8], past_fraglen: u32,
     ) -> IResult<&'a [u8], Vec<Frame>, QuicError> {
-        let (rest, mut frames) = all_consuming(many0(complete(Frame::decode_frame))).parse(input)?;
+        let (rest, mut frames) =
+            all_consuming(many0(complete(Frame::decode_frame))).parse(input)?;
 
         // we use the already seen past fragment data
         let mut crypto_max_size = past_frag.len() as u64;

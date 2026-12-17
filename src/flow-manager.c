@@ -23,12 +23,12 @@
  */
 
 #include "suricata-common.h"
+#include "suricata.h"
 #include "conf.h"
 #include "threadvars.h"
 #include "tm-threads.h"
 #include "runmodes.h"
 
-#include "util-time.h"
 
 #include "flow.h"
 #include "flow-queue.h"
@@ -238,8 +238,9 @@ static inline bool FlowBypassedTimeout(Flow *f, SCTime_t ts, FlowTimeoutCounters
         return true;
     }
 
-    FlowBypassInfo *fc = FlowGetStorageById(f, GetFlowBypassInfoID());
+    FlowBypassInfo *fc = SCFlowGetStorageById(f, GetFlowBypassInfoID());
     if (fc && fc->BypassUpdate) {
+        LiveDevice *dev = LiveDeviceGetById(f->livedev_id);
         /* flow will be possibly updated */
         uint64_t pkts_tosrc = fc->tosrcpktcnt;
         uint64_t bytes_tosrc = fc->tosrcbytecnt;
@@ -252,20 +253,19 @@ static inline bool FlowBypassedTimeout(Flow *f, SCTime_t ts, FlowTimeoutCounters
             bytes_tosrc = fc->tosrcbytecnt - bytes_tosrc;
             pkts_todst = fc->todstpktcnt - pkts_todst;
             bytes_todst = fc->todstbytecnt - bytes_todst;
-            if (f->livedev) {
-                SC_ATOMIC_ADD(f->livedev->bypassed,
-                        pkts_tosrc + pkts_todst);
+            if (dev) {
+                SC_ATOMIC_ADD(dev->bypassed, pkts_tosrc + pkts_todst);
             }
             counters->bypassed_pkts += pkts_tosrc + pkts_todst;
             counters->bypassed_bytes += bytes_tosrc + bytes_todst;
             return false;
         }
         SCLogDebug("No new packet, dead flow %" PRIu64 "", FlowGetId(f));
-        if (f->livedev) {
+        if (dev) {
             if (FLOW_IS_IPV4(f)) {
-                LiveDevSubBypassStats(f->livedev, 1, AF_INET);
+                LiveDevSubBypassStats(dev, 1, AF_INET);
             } else if (FLOW_IS_IPV6(f)) {
-                LiveDevSubBypassStats(f->livedev, 1, AF_INET6);
+                LiveDevSubBypassStats(dev, 1, AF_INET6);
             }
         }
         counters->bypassed_count++;
@@ -303,8 +303,10 @@ static uint32_t ProcessAsideQueue(FlowManagerTimeoutThread *td, FlowTimeoutCount
     while ((f = FlowQueuePrivateGetFromTop(&td->aside_queue)) != NULL) {
         /* flow is still locked */
 
-        if (f->proto == IPPROTO_TCP &&
-                !(f->flags & (FLOW_TIMEOUT_REASSEMBLY_DONE | FLOW_ACTION_DROP)) &&
+        /* An IPS drop ends the flow; an IDS drop is an alert and the app
+         * layer keeps running, so the final flush still applies. */
+        const bool drop_ends = (f->flags & FLOW_ACTION_DROP) != 0 && EngineModeIsIPS();
+        if (f->proto == IPPROTO_TCP && !(f->flags & FLOW_TIMEOUT_REASSEMBLY_DONE) && !drop_ends &&
                 !FlowIsBypassed(f) && FlowNeedsReassembly(f)) {
             /* Send the flow to its thread */
             FlowSendToLocalThread(f);
@@ -800,7 +802,9 @@ static void GetWorkUnitSizing(const uint32_t rows, const uint32_t mp, const bool
     }
     /* minimum busy score is 10 */
     const uint32_t emp = MAX(mp, 10);
-    const uint32_t rows_per_sec = (uint32_t)((float)rows * (float)((float)emp / (float)100));
+    /* ensure minimum rows_per_sec is at least 1 */
+    const uint32_t rows_per_sec =
+            MAX(1, (uint32_t)((float)rows * (float)((float)emp / (float)100)));
     /* calc how much time we estimate the work will take, in ms. We assume
      * each row takes an average of 1usec. Maxing out at 1sec. */
     const uint32_t work_per_unit = MIN(rows_per_sec / 1000, 1000);
@@ -848,6 +852,11 @@ static TmEcode FlowManager(ThreadVars *th_v, void *thread_data)
     /* don't start our activities until time is setup */
     while (!TimeModeIsReady()) {
         if (suricata_ctl_flags != 0)
+            return TM_ECODE_OK;
+        /* THV_KILL too: a run whose file never established a timestamp has
+         * nothing to wait for, and FlowDisableFlowManagerThread() only waits
+         * for THV_RUNNING_DONE */
+        if (TmThreadsCheckFlag(th_v, THV_KILL))
             return TM_ECODE_OK;
         SleepUsec(10);
     }
@@ -955,7 +964,7 @@ static TmEcode FlowManager(ThreadVars *th_v, void *thread_data)
         if (other_last_sec == 0 || other_last_sec < (uint32_t)SCTIME_SECS(ts)) {
             if (ftd->instance == 0) {
                 StatsCounterSetI64(
-                        &th_v->stats, ftd->counter_defrag_memuse, DefragTrackerGetMemcap());
+                        &th_v->stats, ftd->counter_defrag_memuse, DefragTrackerGetMemuse());
                 uint32_t defrag_cnt = DefragTimeoutHash(ts);
                 if (defrag_cnt) {
                     StatsCounterAddI64(
@@ -1089,6 +1098,19 @@ static TmEcode FlowRecyclerThreadDeinit(ThreadVars *t, void *data)
 static void Recycler(ThreadVars *tv, FlowRecyclerThreadData *ftd, Flow *f)
 {
     FLOWLOCK_WRLOCK(f);
+
+#ifdef CAPTURE_OFFLOAD
+    // If the flow was timed out already, we already updated the stats
+    if ((f->flow_end_flags & FLOW_END_FLAG_TIMEOUT) == 0) {
+        FlowTimeoutCounters counters = { 0 };
+        FlowBypassedTimeout(f, TimeGet(), &counters);
+        // TODO use the counters to update
+        // like StatsCounterAddI64(&tv->stats, ftd->cnt.flow_bypassed_cnt_clo,
+        // (int64_t)counters.bypassed_count); same for bypassed_pkts and bypassed_bytes needs to
+        // check if the flow recycler thread can update these stats and give it access to the
+        // StatsCounterId flow_bypassed_cnt_clo and such
+    }
+#endif
 
     (void)OutputFlowLog(tv, ftd->output_thread_data, f);
 

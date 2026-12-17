@@ -31,6 +31,7 @@ extern "C" {
     fn lua_settable(lua: *mut CLuaState, idx: c_long);
     fn lua_pushlstring(lua: *mut CLuaState, s: *const c_char, len: usize);
     fn lua_pushinteger(lua: *mut CLuaState, n: i64);
+    fn lua_pushnil(lua: *mut CLuaState);
 }
 
 pub struct LuaState {
@@ -38,7 +39,6 @@ pub struct LuaState {
 }
 
 impl LuaState {
-
     pub fn newtable(&self) {
         unsafe {
             lua_createtable(self.lua, 0, 0);
@@ -57,9 +57,21 @@ impl LuaState {
         }
     }
 
+    pub fn pushbytes(&self, val: &[u8]) {
+        unsafe {
+            lua_pushlstring(self.lua, val.as_ptr() as *const c_char, val.len());
+        }
+    }
+
     pub fn pushinteger(&self, val: i64) {
         unsafe {
             lua_pushinteger(self.lua, val);
+        }
+    }
+
+    pub fn pushnil(&self) {
+        unsafe {
+            lua_pushnil(self.lua);
         }
     }
 }

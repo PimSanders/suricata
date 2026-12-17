@@ -37,7 +37,6 @@
 #include "util-ip.h"
 #include "util-path.h"
 #include "util-print.h"
-#include "util-unittest.h"
 #include "util-validate.h"
 #include "util-radix4-tree.h"
 #include "util-radix6-tree.h"
@@ -354,6 +353,17 @@ static int SRepLoadCatFile(const char *filename)
     return r;
 }
 
+static inline size_t GetEffectiveLineLen(const char *line)
+{
+    size_t len = strlen(line);
+    /* ignore comments and empty lines */
+    if (len == 0 || line[0] == '\n' || line[0] == '\r' || line[0] == ' ' || line[0] == '#' ||
+            line[0] == '\t')
+        return 0;
+
+    return len;
+}
+
 int SRepLoadCatFileFromFD(FILE *fp)
 {
     char line[8192] = "";
@@ -365,21 +375,11 @@ int SRepLoadCatFileFromFD(FILE *fp)
     BUG_ON(SRepGetVersion() > 0);
 
     while(fgets(line, (int)sizeof(line), fp) != NULL) {
-        size_t len = strlen(line);
+        size_t len = GetEffectiveLineLen(line);
         if (len == 0)
             continue;
-
-        /* ignore comments and empty lines */
-        if (line[0] == '\n' || line [0] == '\r' || line[0] == ' ' || line[0] == '#' || line[0] == '\t')
-            continue;
-
-        while (isspace((unsigned char)line[--len]));
 
         /* Check if we have a trailing newline, and remove it */
-        len = strlen(line);
-        if (len == 0)
-            continue;
-
         if (line[len - 1] == '\n' || line[len - 1] == '\r') {
             line[len - 1] = '\0';
         }
@@ -425,21 +425,11 @@ int SRepLoadFileFromFD(SRepCIDRTree *cidr_ctx, FILE *fp)
     char line[8192] = "";
 
     while(fgets(line, (int)sizeof(line), fp) != NULL) {
-        size_t len = strlen(line);
+        size_t len = GetEffectiveLineLen(line);
         if (len == 0)
             continue;
-
-        /* ignore comments and empty lines */
-        if (line[0] == '\n' || line [0] == '\r' || line[0] == ' ' || line[0] == '#' || line[0] == '\t')
-            continue;
-
-        while (isspace((unsigned char)line[--len]));
 
         /* Check if we have a trailing newline, and remove it */
-        len = strlen(line);
-        if (len == 0)
-            continue;
-
         if (line[len - 1] == '\n' || line[len - 1] == '\r') {
             line[len - 1] = '\0';
         }
@@ -524,7 +514,7 @@ static char *SRepCompleteFilePath(char *file)
 
     /* Path not specified */
     if (PathIsRelative(file)) {
-        if (SCConfGet("default-reputation-path", &defaultpath) == 1) {
+        if (SCConfGetNonNull("default-reputation-path", &defaultpath) == 1) {
             SCLogDebug("Default path: %s", defaultpath);
             size_t path_len = sizeof(char) * (strlen(defaultpath) +
                           strlen(file) + 2);

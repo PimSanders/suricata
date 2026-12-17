@@ -1,4 +1,4 @@
-/* Copyright (C) 2025 Open Information Security Foundation
+/* Copyright (C) 2025-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -72,10 +72,7 @@ static bool IsFloat(const char *in, size_t ins)
         return true;
     }
     /* if value is 0 then we need to check if some parsing has been done */
-    if (val == 0 && (endptr == in)) {
-        return false;
-    }
-    return true;
+    return val != 0 || endptr != in;
 }
 
 static int ParseJsonLine(const char *in, size_t ins, DataJsonType *rep_out)
@@ -423,6 +420,10 @@ static uint32_t DatajsonAddStringElement(Dataset *set, json_t *value, char *json
     }
 
     *found = true;
+    if (!json_is_string(key)) {
+        FatalErrorOnInit("dataset: %s failed to get value because it is not a string", set->name);
+        return 0;
+    }
 
     const char *val_key = json_string_value(key);
     if (val_key == NULL) {
@@ -471,6 +472,10 @@ static uint32_t DatajsonAddMd5Element(Dataset *set, json_t *value, char *json_ke
 
     *found = true;
 
+    if (!json_is_string(key)) {
+        FatalErrorOnInit("dataset: %s failed to get value because it is not a string", set->name);
+        return 0;
+    }
     const char *hash_string = json_string_value(key);
     if (strlen(hash_string) != SC_MD5_HEX_LEN) {
         FatalErrorOnInit("Not correct length for a hash");
@@ -515,6 +520,10 @@ static uint32_t DatajsonAddSha256Element(Dataset *set, json_t *value, char *json
 
     *found = true;
 
+    if (!json_is_string(key)) {
+        FatalErrorOnInit("dataset: %s failed to get value because it is not a string", set->name);
+        return 0;
+    }
     const char *hash_string = json_string_value(key);
     if (strlen(hash_string) != SC_SHA256_HEX_LEN) {
         FatalErrorOnInit("Not correct length for a hash");
@@ -560,6 +569,10 @@ static uint32_t DatajsonAddIpv4Element(Dataset *set, json_t *value, char *json_k
 
     *found = true;
 
+    if (!json_is_string(key)) {
+        FatalErrorOnInit("dataset: %s failed to get value because it is not a string", set->name);
+        return 0;
+    }
     const char *ip_string = json_string_value(key);
     struct in_addr in;
     if (inet_pton(AF_INET, ip_string, &in) != 1) {
@@ -600,6 +613,10 @@ static uint32_t DatajsonAddIPv6Element(Dataset *set, json_t *value, char *json_k
 
     *found = true;
 
+    if (!json_is_string(key)) {
+        FatalErrorOnInit("dataset: %s failed to get value because it is not a string", set->name);
+        return 0;
+    }
     const char *ip_string = json_string_value(key);
     struct in6_addr in6;
     int ret = DatasetParseIpv6String(set, ip_string, &in6);
@@ -661,11 +678,12 @@ Dataset *DatajsonGet(const char *name, enum DatasetTypes type, const char *load,
 
     char cnf_name[128];
     snprintf(cnf_name, sizeof(cnf_name), "datasets.%s.hash", name);
+    const bool reset_memcap = strlen(set->load) > 0;
     switch (type) {
         case DATASET_TYPE_MD5:
             set->hash = THashInit(cnf_name, sizeof(Md5Type), Md5StrJsonSet, Md5StrJsonFree,
-                    Md5StrHash, Md5StrCompare, NULL, Md5StrJsonGetLength, load != NULL ? 1 : 0,
-                    memcap, hashsize);
+                    Md5StrHash, Md5StrCompare, NULL, Md5StrJsonGetLength, reset_memcap, memcap,
+                    hashsize);
             if (set->hash == NULL)
                 goto out_err;
             if (DatajsonLoadMd5(set, json_key_value, json_array_key, format) < 0)
@@ -673,8 +691,8 @@ Dataset *DatajsonGet(const char *name, enum DatasetTypes type, const char *load,
             break;
         case DATASET_TYPE_STRING:
             set->hash = THashInit(cnf_name, sizeof(StringType), StringJsonSet, StringJsonFree,
-                    StringHash, StringCompare, NULL, StringJsonGetLength, load != NULL ? 1 : 0,
-                    memcap, hashsize);
+                    StringHash, StringCompare, NULL, StringJsonGetLength, reset_memcap, memcap,
+                    hashsize);
             if (set->hash == NULL)
                 goto out_err;
             if (DatajsonLoadString(set, json_key_value, json_array_key, format) < 0) {
@@ -684,8 +702,8 @@ Dataset *DatajsonGet(const char *name, enum DatasetTypes type, const char *load,
             break;
         case DATASET_TYPE_SHA256:
             set->hash = THashInit(cnf_name, sizeof(Sha256Type), Sha256StrJsonSet, Sha256StrJsonFree,
-                    Sha256StrHash, Sha256StrCompare, NULL, Sha256StrJsonGetLength,
-                    load != NULL ? 1 : 0, memcap, hashsize);
+                    Sha256StrHash, Sha256StrCompare, NULL, Sha256StrJsonGetLength, reset_memcap,
+                    memcap, hashsize);
             if (set->hash == NULL)
                 goto out_err;
             if (DatajsonLoadSha256(set, json_key_value, json_array_key, format) < 0)
@@ -693,7 +711,7 @@ Dataset *DatajsonGet(const char *name, enum DatasetTypes type, const char *load,
             break;
         case DATASET_TYPE_IPV4:
             set->hash = THashInit(cnf_name, sizeof(IPv4Type), IPv4JsonSet, IPv4JsonFree, IPv4Hash,
-                    IPv4Compare, NULL, IPv4JsonGetLength, load != NULL ? 1 : 0, memcap, hashsize);
+                    IPv4Compare, NULL, IPv4JsonGetLength, reset_memcap, memcap, hashsize);
             if (set->hash == NULL)
                 goto out_err;
             if (DatajsonLoadIPv4(set, json_key_value, json_array_key, format) < 0)
@@ -701,7 +719,7 @@ Dataset *DatajsonGet(const char *name, enum DatasetTypes type, const char *load,
             break;
         case DATASET_TYPE_IPV6:
             set->hash = THashInit(cnf_name, sizeof(IPv6Type), IPv6JsonSet, IPv6JsonFree, IPv6Hash,
-                    IPv6Compare, NULL, IPv6JsonGetLength, load != NULL ? 1 : 0, memcap, hashsize);
+                    IPv6Compare, NULL, IPv6JsonGetLength, reset_memcap, memcap, hashsize);
             if (set->hash == NULL)
                 goto out_err;
             if (DatajsonLoadIPv6(set, json_key_value, json_array_key, format) < 0)

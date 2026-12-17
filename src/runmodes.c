@@ -1,4 +1,4 @@
-/* Copyright (C) 2007-2024 Open Information Security Foundation
+/* Copyright (C) 2007-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -28,7 +28,7 @@
 #include "util-debug.h"
 #include "util-affinity.h"
 #include "conf.h"
-#include "log-flush.h"
+#include "log-maintenance.h"
 #include "runmodes.h"
 #include "runmode-af-packet.h"
 #include "runmode-af-xdp.h"
@@ -44,7 +44,6 @@
 #include "runmode-pcap-file.h"
 #include "runmode-unix-socket.h"
 #include "runmode-windivert.h"
-#include "util-unittest.h"
 #include "util-misc.h"
 #include "util-plugin.h"
 
@@ -245,7 +244,6 @@ void RunModeRegisterRunModes(void)
     RunModeUnixSocketRegister();
     RunModeIpsWinDivertRegister();
     RunModeDpdkRegister();
-    SCRunModeLibIdsRegister();
 #ifdef UNITTESTS
     UtRunModeRegister();
 #endif
@@ -358,9 +356,6 @@ static const char *RunModeGetConfOrDefault(int capture_mode, const char *capture
                 custom_mode = RunModeDpdkGetDefaultMode();
                 break;
 #endif
-            case RUNMODE_LIB:
-                custom_mode = SCRunModeLibGetDefaultMode();
-                break;
             default:
                 return NULL;
         }
@@ -409,8 +404,6 @@ int RunModeEngineIsIPS(int capture_mode, const char *runmode, const char *captur
 void RunModeDispatch(int runmode, const char *custom_mode, const char *capture_plugin_name,
         const char *capture_plugin_args)
 {
-    char *local_custom_mode = NULL;
-
     if (custom_mode == NULL) {
         custom_mode = RunModeGetConfOrDefault(runmode, capture_plugin_name);
         if (custom_mode == NULL)
@@ -441,9 +434,6 @@ void RunModeDispatch(int runmode, const char *custom_mode, const char *capture_p
 
     mode->RunModeFunc();
 
-    if (local_custom_mode != NULL)
-        SCFree(local_custom_mode);
-
     /* Check if the alloted queues have at least 1 reader and writer */
     TmValidateQueueState();
 
@@ -455,7 +445,7 @@ void RunModeDispatch(int runmode, const char *custom_mode, const char *capture_p
             BypassedFlowManagerThreadSpawn();
         }
         StatsSpawnThreads();
-        LogFlushThreads();
+        LogMaintenanceThreadSpawn();
         TmThreadsSealThreads();
     }
 }
@@ -492,6 +482,7 @@ void RunModeRegisterNewRunMode(enum SCRunModes runmode, const char *name, const 
                 name);
     }
 
+    DEBUG_VALIDATE_BUG_ON(runmode >= RUNMODE_USER_MAX); // help scan-build
     void *ptmp = SCRealloc(runmodes[runmode].runmodes,
                      (runmodes[runmode].cnt + 1) * sizeof(RunMode));
     if (ptmp == NULL) {
@@ -537,7 +528,6 @@ static void RunOutputFreeList(void)
     }
 }
 
-static int file_logger_count = 0;
 static int filedata_logger_count = 0;
 
 int RunModeOutputFiledataEnabled(void)
@@ -591,7 +581,6 @@ void RunModeShutDown(void)
     OutputClearActiveLoggers();
 
     /* Reset logger counts. */
-    file_logger_count = 0;
     filedata_logger_count = 0;
 }
 
@@ -634,10 +623,18 @@ static void SetupOutput(
         SCOutputRegisterPacketLogger(module->logger_id, module->name, module->PacketLogFunc,
                 module->PacketConditionFunc, output_ctx, module->ThreadInit, module->ThreadDeinit);
     } else if (module->TxLogFunc) {
-        SCLogDebug("%s is a tx logger", module->name);
-        SCOutputRegisterTxLogger(module->logger_id, module->name, module->alproto,
-                module->TxLogFunc, output_ctx, module->tc_log_progress, module->ts_log_progress,
-                module->TxLogCondition, module->ThreadInit, module->ThreadDeinit);
+        if (module->sub_state == 0) {
+            SCLogDebug("%s is a tx logger", module->name);
+            SCOutputRegisterTxLogger(module->logger_id, module->name, module->alproto,
+                    module->TxLogFunc, output_ctx, module->tc_log_progress, module->ts_log_progress,
+                    module->TxLogCondition, module->ThreadInit, module->ThreadDeinit);
+        } else {
+            SCLogDebug("%s is a tx logger for sub state %u", module->name, module->sub_state);
+            SCOutputRegisterTxLoggerForSubState(module->logger_id, module->name, module->alproto,
+                    module->sub_state, module->TxLogFunc, output_ctx, module->tc_log_progress,
+                    module->ts_log_progress, module->TxLogCondition, module->ThreadInit,
+                    module->ThreadDeinit);
+        }
         /* Not used with wild card loggers */
         if (module->alproto != ALPROTO_UNKNOWN) {
             logger_bits[module->alproto] |= BIT_U32(module->logger_id);
@@ -651,7 +648,6 @@ static void SetupOutput(
         SCLogDebug("%s is a file logger", module->name);
         SCOutputRegisterFileLogger(module->logger_id, module->name, module->FileLogFunc, output_ctx,
                 module->ThreadInit, module->ThreadDeinit);
-        file_logger_count++;
     } else if (module->StreamingLogFunc) {
         SCLogDebug("%s is a streaming logger", module->name);
         SCOutputRegisterStreamingLogger(module->logger_id, module->name, module->StreamingLogFunc,

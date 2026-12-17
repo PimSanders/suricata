@@ -24,6 +24,23 @@
 #ifndef SURICATA_DECODE_H
 #define SURICATA_DECODE_H
 
+enum SCPacketTunnelProto {
+    DECODE_TUNNEL_ETHERNET,
+    DECODE_TUNNEL_ERSPANII,
+    DECODE_TUNNEL_ERSPANI,
+    DECODE_TUNNEL_VXLAN,
+    DECODE_TUNNEL_VLAN,
+    DECODE_TUNNEL_IPV4,
+    DECODE_TUNNEL_IPV6,
+    DECODE_TUNNEL_IPV6_TEREDO, /**< separate protocol for stricter error handling */
+    DECODE_TUNNEL_PPP,
+    DECODE_TUNNEL_NSH,
+    DECODE_TUNNEL_ARP,
+    DECODE_TUNNEL_ERSPANIII,
+    DECODE_TUNNEL_UNSET
+};
+
+#ifndef SURICATA_BINDGEN_H
 //#define DBG_THREADS
 #define COUNTERS
 
@@ -32,6 +49,7 @@
 #include "threadvars.h"
 #include "util-debug.h"
 #include "decode-events.h"
+#include "packet-bindgen.h"
 #include "util-exception-policy-types.h"
 #include "util-datalink.h"
 #ifdef PROFILING
@@ -85,6 +103,7 @@ enum PktSrcEnum {
 #include "decode-ipv6.h"
 #include "decode-icmpv4.h"
 #include "decode-icmpv6.h"
+#include "decode-igmp.h"
 #include "decode-tcp.h"
 #include "decode-udp.h"
 #include "decode-sctp.h"
@@ -247,8 +266,9 @@ struct PacketContextData {
  * found in this packet */
 typedef struct PacketAlert_ {
     SigIntId iid;   /* Internal ID, used for sorting */
-    uint8_t action; /* Internal num, used for thresholding */
+    uint8_t action; /* Rule or threshold action to be applied to packet */
     uint8_t flags;
+    uint8_t sub_state; /**< tx sub state. 0 if not used. */
     const struct Signature_ *s;
     uint64_t tx_id; /* Used for sorting */
     int64_t frame_id;
@@ -286,6 +306,7 @@ extern uint16_t packet_alert_max;
 typedef struct PacketAlerts_ {
     uint16_t cnt;
     uint16_t discarded;
+    uint16_t firewall_discarded; /* alerts discarded after a drop, in fw mode*/
     uint16_t suppressed;
     PacketAlert *alerts;
     /* single pa used when we're dropping,
@@ -293,8 +314,10 @@ typedef struct PacketAlerts_ {
     PacketAlert drop;
 } PacketAlerts;
 
+struct Packet_;
 PacketAlert *PacketAlertCreate(void);
 void PacketAlertRecycle(PacketAlert *pa_array, uint16_t cnt);
+void PacketAlertDropReset(struct Packet_ *p);
 
 void PacketAlertFree(PacketAlert *pa);
 
@@ -384,6 +407,7 @@ enum PacketDropReason {
     PKT_DROP_REASON_DEFRAG_MEMCAP,
     PKT_DROP_REASON_FLOW_MEMCAP,
     PKT_DROP_REASON_FLOW_DROP,
+    PKT_DROP_REASON_EP_FLOW_DROP,
     PKT_DROP_REASON_APPLAYER_ERROR,
     PKT_DROP_REASON_APPLAYER_MEMCAP,
     PKT_DROP_REASON_RULES,
@@ -393,12 +417,20 @@ enum PacketDropReason {
     PKT_DROP_REASON_STREAM_MIDSTREAM,
     PKT_DROP_REASON_STREAM_REASSEMBLY,
     PKT_DROP_REASON_STREAM_URG,
-    PKT_DROP_REASON_NFQ_ERROR,             /**< no nfq verdict, must be error */
-    PKT_DROP_REASON_INNER_PACKET,          /**< drop issued by inner (tunnel) packet */
-    PKT_DROP_REASON_DEFAULT_PACKET_POLICY, /**< drop issued by default packet policy */
-    PKT_DROP_REASON_DEFAULT_APP_POLICY,    /**< drop issued by default app policy */
-    PKT_DROP_REASON_STREAM_PRE_HOOK,       /**< drop issued in the pre_stream hook */
-    PKT_DROP_REASON_FLOW_PRE_HOOK,         /**< drop issued in the pre_flow hook */
+    PKT_DROP_REASON_NFQ_ERROR,     /**< no nfq verdict, must be error */
+    PKT_DROP_REASON_CAPTURE_ERROR, /**< capture can't receive or forward the packet in full */
+    PKT_DROP_REASON_INNER_PACKET,  /**< drop issued by inner (tunnel) packet */
+/** If more non-firewall drop reasons are added, make sure not to "break" PKT_DROP_REASON_NON_FW_MAX
+ */
+/* Limiter for non-firewall drop reasons. */
+#define PKT_DROP_REASON_NON_FW_MAX PKT_DROP_REASON_INNER_PACKET
+    /** Firewall-related reasons only */
+    PKT_DROP_REASON_FW_RULES,
+    PKT_DROP_REASON_FW_DEFAULT_PACKET_POLICY, /**< drop issued by default packet policy */
+    PKT_DROP_REASON_FW_DEFAULT_APP_POLICY,    /**< drop issued by default app policy */
+    PKT_DROP_REASON_FW_STREAM_PRE_HOOK,       /**< drop issued in the pre_stream hook */
+    PKT_DROP_REASON_FW_FLOW_PRE_HOOK,         /**< drop issued in the pre_flow hook */
+    PKT_DROP_REASON_FW_FLOW_DROP,
     PKT_DROP_REASON_MAX,
 };
 
@@ -421,13 +453,6 @@ struct PacketL2 {
     union L2Hdrs {
         EthernetHdr *ethh;
     } hdrs;
-};
-
-enum PacketL3Types {
-    PACKET_L3_UNKNOWN = 0,
-    PACKET_L3_IPV4,
-    PACKET_L3_IPV6,
-    PACKET_L3_ARP,
 };
 
 struct PacketL3 {
@@ -456,6 +481,7 @@ enum PacketL4Types {
     PACKET_L4_UDP,
     PACKET_L4_ICMPV4,
     PACKET_L4_ICMPV6,
+    PACKET_L4_IGMP,
     PACKET_L4_SCTP,
     PACKET_L4_GRE,
     PACKET_L4_ESP,
@@ -473,11 +499,14 @@ struct PacketL4 {
         SCTPHdr *sctph;
         GREHdr *greh;
         ESPHdr *esph;
+        IGMPHdr *igmph;
     } hdrs;
     union L4Vars {
         TCPVars tcp;
         ICMPV4Vars icmpv4;
         ICMPV6Vars icmpv6;
+        IGMPVars igmp;
+        SCTPVars sctp;
     } vars;
 };
 
@@ -525,6 +554,11 @@ typedef struct Packet_
      * has the exact same tuple as the lower levels */
     uint8_t recursion_level;
 
+    /* tunnel id if any, PKT_TUNNEL_UNKNOWN if unknown, 0 if none
+     * tunnel ids are configured in suricata.yaml decoder.tunnels section
+     */
+    uint16_t tunnel_id;
+
     uint16_t vlan_id[VLAN_MAX_LAYERS];
     uint8_t vlan_idx;
 
@@ -540,6 +574,12 @@ typedef struct Packet_
     /** bit flags of SignatureHookPkt values this packet should trigger */
     uint16_t pkt_hooks;
 
+    /* tunnel type: none, root or child */
+    uint8_t ttype; // enum PacketTunnelType
+
+    /* tunnel protocol */
+    uint8_t tproto; // enum SCPacketTunnelProto
+
     /* Pkt Flags */
     uint32_t flags;
 
@@ -548,9 +588,6 @@ typedef struct Packet_
     /* raw hash value for looking up the flow, will need to modulated to the
      * hash size still */
     uint32_t flow_hash;
-
-    /* tunnel type: none, root or child */
-    enum PacketTunnelType ttype;
 
     SCTime_t ts;
 
@@ -615,7 +652,9 @@ typedef struct Packet_
     uint8_t *ext_pkt;
 
     /* Incoming interface */
-    struct LiveDevice_ *livedev;
+    uint16_t livedev_id;
+    /* Outgoing interface (bridge modes) */
+    uint16_t livedev_dst_id;
 
     PacketAlerts alerts;
 
@@ -954,6 +993,25 @@ static inline bool PacketIsARP(const Packet *p)
     return p->l3.type == PACKET_L3_ARP;
 }
 
+static inline IGMPHdr *PacketSetIGMP(Packet *p, const uint8_t *buf)
+{
+    DEBUG_VALIDATE_BUG_ON(p->l4.type != PACKET_L4_UNKNOWN);
+    p->l4.type = PACKET_L4_IGMP;
+    p->l4.hdrs.igmph = (IGMPHdr *)buf;
+    return p->l4.hdrs.igmph;
+}
+
+static inline const IGMPHdr *PacketGetIGMP(const Packet *p)
+{
+    DEBUG_VALIDATE_BUG_ON(p->l4.type != PACKET_L4_IGMP);
+    return p->l4.hdrs.igmph;
+}
+
+static inline bool PacketIsIGMP(const Packet *p)
+{
+    return p->l4.type == PACKET_L4_IGMP;
+}
+
 /** \brief Structure to hold thread specific data for all decode modules */
 typedef struct DecodeThreadVars_
 {
@@ -982,6 +1040,7 @@ typedef struct DecodeThreadVars_
     StatsCounterId counter_udp;
     StatsCounterId counter_icmpv4;
     StatsCounterId counter_icmpv6;
+    StatsCounterId counter_igmp;
     StatsCounterId counter_arp;
     StatsCounterId counter_ethertype_unknown;
 
@@ -990,6 +1049,11 @@ typedef struct DecodeThreadVars_
     StatsCounterId counter_raw;
     StatsCounterId counter_null;
     StatsCounterId counter_sctp;
+    StatsCounterId counter_sctp_init;
+    StatsCounterId counter_sctp_init_ack;
+    StatsCounterId counter_sctp_data;
+    StatsCounterId counter_sctp_abort;
+    StatsCounterId counter_sctp_shutdown;
     StatsCounterId counter_esp;
     StatsCounterId counter_ppp;
     StatsCounterId counter_geneve;
@@ -1098,22 +1162,11 @@ static inline void PacketTunnelSetVerdicted(Packet *p)
     p->tunnel_verdicted = true;
 }
 
-enum DecodeTunnelProto {
-    DECODE_TUNNEL_ETHERNET,
-    DECODE_TUNNEL_ERSPANII,
-    DECODE_TUNNEL_ERSPANI,
-    DECODE_TUNNEL_VLAN,
-    DECODE_TUNNEL_IPV4,
-    DECODE_TUNNEL_IPV6,
-    DECODE_TUNNEL_IPV6_TEREDO, /**< separate protocol for stricter error handling */
-    DECODE_TUNNEL_PPP,
-    DECODE_TUNNEL_NSH,
-    DECODE_TUNNEL_ARP,
-    DECODE_TUNNEL_UNSET
-};
-
 Packet *PacketTunnelPktSetup(ThreadVars *tv, DecodeThreadVars *dtv, Packet *parent,
-                             const uint8_t *pkt, uint32_t len, enum DecodeTunnelProto proto);
+        const uint8_t *pkt, uint32_t len, enum SCPacketTunnelProto proto);
+Packet *PacketTunnelPktSetupWithSession(ThreadVars *tv, DecodeThreadVars *dtv, Packet *parent,
+        const uint8_t *pkt, uint32_t len, enum SCPacketTunnelProto proto, uint32_t *session);
+void PacketSetTunnelId(Packet *p, uint32_t session);
 Packet *PacketDefragPktSetup(Packet *parent, const uint8_t *pkt, uint32_t len, uint8_t proto);
 void PacketDefragPktSetupParent(Packet *parent);
 void DecodeRegisterPerfCounters(DecodeThreadVars *, ThreadVars *);
@@ -1148,7 +1201,7 @@ int DecodePPPOEDiscovery(ThreadVars *, DecodeThreadVars *, Packet *, const uint8
 int DecodeNull(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 int DecodeRaw(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 int DecodeIPV4(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint16_t);
-int DecodeIPV6(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint16_t);
+int DecodeIPV6(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 int DecodeICMPV4(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 int DecodeICMPV6(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 int DecodeTCP(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint16_t);
@@ -1163,12 +1216,16 @@ int DecodeIEEE8021ah(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *
 int DecodeGeneve(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 int DecodeVXLAN(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 int DecodeMPLS(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
-int DecodeERSPAN(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
-int DecodeERSPANTypeI(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
+int DecodeERSPANTypeIII(
+        ThreadVars *, DecodeThreadVars *, Packet *, Packet *, const uint8_t *, uint32_t);
+int DecodeERSPAN(ThreadVars *, DecodeThreadVars *, Packet *, Packet *, const uint8_t *, uint32_t);
+int DecodeERSPANTypeI(
+        ThreadVars *, DecodeThreadVars *, Packet *, Packet *, const uint8_t *, uint32_t);
 int DecodeCHDLC(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 int DecodeTEMPLATE(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 int DecodeNSH(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 int DecodeARP(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
+int DecodeIGMP(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t);
 
 #ifdef UNITTESTS
 void DecodeIPV6FragHeader(Packet *p, const uint8_t *pkt,
@@ -1183,6 +1240,7 @@ typedef int (*DecoderFunc)(ThreadVars *tv, DecodeThreadVars *dtv, Packet *p,
 void DecodeGlobalConfig(void);
 void PacketAlertGetMaxConfig(void);
 void DecodeUnregisterCounters(void);
+void DecodeGlobalConfigDeinit(void);
 
 #define ENGINE_SET_EVENT(p, e) do { \
     SCLogDebug("p %p event %d", (p), e); \
@@ -1277,7 +1335,10 @@ void DecodeUnregisterCounters(void);
                    depth reached. */
 #define PKT_STREAM_NOPCAPLOG BIT_U32(12)
 
-// vacancy 2x
+/** Packet was bypassed by a (firewall) rule */
+#define PKT_FW_BYPASSED BIT_U32(13)
+
+// vacancy
 
 /** Packet checksum is not computed (TX packet for example) */
 #define PKT_IGNORE_CHECKSUM BIT_U32(15)
@@ -1316,12 +1377,8 @@ void DecodeUnregisterCounters(void);
 #define PKT_FIRST_ALERTS BIT_U32(29)
 #define PKT_FIRST_TAG    BIT_U32(30)
 
-#define PKT_PSEUDO_LOG_FLUSH BIT_U32(31) /**< Detect/log flush for protocol upgrade */
-
 /** \brief return 1 if the packet is a pseudo packet */
-#define PKT_IS_PSEUDOPKT(p) \
-    ((p)->flags & (PKT_PSEUDO_STREAM_END|PKT_PSEUDO_DETECTLOG_FLUSH))
-#define PKT_IS_FLUSHPKT(p) ((p)->flags & (PKT_PSEUDO_LOG_FLUSH))
+#define PKT_IS_PSEUDOPKT(p) ((p)->flags & (PKT_PSEUDO_STREAM_END | PKT_PSEUDO_DETECTLOG_FLUSH))
 
 #define PKT_SET_SRC(p, src_val) ((p)->pkt_src = src_val)
 
@@ -1463,8 +1520,7 @@ static inline bool DecodeNetworkLayer(ThreadVars *tv, DecodeThreadVars *dtv,
             break;
         }
         case ETHERNET_TYPE_IPV6: {
-            uint16_t ip_len = (len < USHRT_MAX) ? (uint16_t)len : (uint16_t)USHRT_MAX;
-            DecodeIPV6(tv, dtv, p, data, ip_len);
+            DecodeIPV6(tv, dtv, p, data, len);
             break;
         }
         case ETHERNET_TYPE_PPPOE_SESS:
@@ -1517,6 +1573,7 @@ static inline bool DecodeNetworkLayer(ThreadVars *tv, DecodeThreadVars *dtv,
     }
     return true;
 }
+#endif // SURICATA_BINDGEN_H
 
 uint64_t PcapPacketCntGet(const Packet *p);
 void PcapPacketCntSet(Packet *p, uint64_t pcap_cnt);

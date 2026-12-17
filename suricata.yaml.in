@@ -92,6 +92,8 @@ outputs:
       enabled: yes
       filename: fast.log
       append: yes
+      # Compress IPv6 addresses per RFC5952 as they are added to the fast log. The default is no.
+      # ipv6-compress: no
       #filetype: regular # 'regular', 'unix_stream' or 'unix_dgram'
 
   # Extensible Event Format (nicknamed EVE) event log in JSON format
@@ -146,6 +148,9 @@ outputs:
 
       # include the name of the input pcap file in pcap file processing mode
       pcap-file: false
+
+      # Compress IPv6 addresses per RFC5952 as they are added to the eve-log. The default is no.
+      # ipv6-compress: no
 
       # Community Flow ID
       # Adds a 'community_id' field to EVE records. These are meant to give
@@ -323,6 +328,8 @@ outputs:
         - ftp
         - rdp
         - nfs
+        #- ntp:
+        #    enabled: no
         - smb:
             # restrict to only certain types in the following list
             #types: [file, tree_connect, negotiate, dcerpc, create,
@@ -338,6 +345,9 @@ outputs:
         - quic
         - ldap
         - pop3
+        - llmnr
+        #- modbus
+        - imap
         - arp:
             enabled: no        # Many events can be logged. Disabled by default
         - dhcp:
@@ -467,6 +477,8 @@ outputs:
       enabled: no
       filename: alert-debug.log
       append: yes
+      # Compress IPv6 addresses per RFC5952 as they are added to the alert log. The default is no.
+      # ipv6-compress: no
       #filetype: regular # 'regular', 'unix_stream' or 'unix_dgram'
 
   # Stats.log contains data from various counters of the Suricata engine.
@@ -590,14 +602,14 @@ outputs:
       #   - script1.lua
 
 heartbeat:
-  # The output-flush-interval value governs how often Suricata will instruct the
-  # detection threads to flush their EVE output. Specify the value in seconds [1-60]
-  # and Suricata will initiate EVE log output flushes at that interval. A value
-  # of 0 means no EVE log output flushes are initiated. When the EVE output
+  # The output-flush-interval value governs how often Suricata will flush
+  # EVE log file output. Specify the value in seconds [1-60] and Suricata will
+  # flush all active EVE log files at that interval. A value of 0 means
+  # no EVE log output flushes are performed. When the EVE output
   # buffer-size value is non-zero, some EVE output that was written may remain
   # buffered. The output-flush-interval governs how much buffered data exists.
   #
-  # The default value is: 0 (never instruct detection threads to flush output)
+  # The default value is: 0 (no periodic flushing)
   #output-flush-interval: 0
 
 # Logging configuration.  This is not about logging IDS alerts/events, but
@@ -832,6 +844,9 @@ dpdk:
       # - ips: the same as tap mode but it also drops packets that are flagged by rules to be dropped
       copy-mode: none
       copy-iface: none # or PCIe address of the second interface
+      # tap/ips: forward segmented mbufs that cannot be merged into one mbuf
+      # instead of dropping them; this can select a slower TX path on some NICs
+      tx-segmented-mbufs: false
 
     - interface: default
       threads: auto
@@ -849,6 +864,7 @@ dpdk:
       tx-descriptors: auto
       copy-mode: none
       copy-iface: none
+      tx-segmented-mbufs: false
 
 
 # Cross platform libpcap capture support
@@ -925,6 +941,8 @@ pcap-file:
 # The option "enabled" takes 3 values - "yes", "no", "detection-only".
 # "yes" enables both detection and the parser, "no" disables both, and
 # "detection-only" enables protocol detection only (parser disabled).
+# This option is first evaluated per carrier protocol e.g. sip.tcp.enabled will be
+# evaluated first and if it is not found then, sip.enabled will be checked.
 app-layer:
   # error-policy: ignore
   protocols:
@@ -934,6 +952,7 @@ app-layer:
       enabled: yes
       detection-ports:
         dp: 5900, 5901, 5902, 5903, 5904, 5905, 5906, 5907, 5908, 5909
+      # max-string-length: 4 KiB
     mqtt:
       enabled: yes
       # max-msg-length: 1 MiB
@@ -941,6 +960,8 @@ app-layer:
       # unsubscribe-topic-match-limit: 100
       # Maximum number of live MQTT transactions per flow
       # max-tx: 4096
+      # Maximum number of messages per transaction
+      # max-messages: 1024
     krb5:
       enabled: yes
     bittorrent-dht:
@@ -974,11 +995,15 @@ app-layer:
       #encryption-handling: track-only
 
     pgsql:
-      enabled: no
+      # enabled: no
       # Stream reassembly size for PostgreSQL. By default, track it completely.
-      stream-depth: 0
+      # stream-depth: 0
       # Maximum number of live PostgreSQL transactions per flow
       # max-tx: 1024
+      # Maximum number of responses per PGSQL transaction
+      # Accepted values: 21-64, (min 21 to accommodate a full Startup sequence
+      # of responses)
+      # max-responses: 64
     dcerpc:
       enabled: yes
       # Maximum number of live DCERPC transactions per flow
@@ -988,11 +1013,16 @@ app-layer:
     ftp:
       enabled: yes
       # memcap: 64 MiB
+      # max-tx: 1024
+      # Maximum number of preliminary (1xx) responses kept per transaction.
+      # max-preliminary-responses: 16
     websocket:
       #enabled: yes
       # Maximum used payload size, the rest is skipped
       # Also applies as a maximum for uncompressed data
       # max-payload-size: 64 KiB
+      # Max decompression ratio once max-payload-size is reached
+      # max-ratio: 128
     rdp:
       #enabled: yes
     ssh:
@@ -1012,16 +1042,28 @@ app-layer:
     http2:
       enabled: yes
       # Maximum number of live HTTP2 streams in a flow
-      #max-streams: 4096
+      #max-streams: 256
       # Maximum headers table size
       #max-table-size: 65536
       # Maximum reassembly size for header + continuation frames
       #max-reassembly-size: 102400
+      # Maximum number of frames per tx
+      #max-frames: 65536
+      # Maximum number of headers per tx for each direction
+      #max-header-count: 1024
+      # Maximum data to decompress if the decompress ratio is too high
+      #compression-bomb-limit: 1MiB
     smtp:
       enabled: yes
       raw-extraction: no
       # Maximum number of live SMTP transactions per flow
       # max-tx: 256
+      # Maximum memory for the RCPT TO recipients of a flow's live
+      # transactions. Set to 0 to remove the limit.
+      # max-rcpt-size: 64KiB
+      # Maximum number of RCPT TO recipients of a flow's live transactions.
+      # Set to 0 to remove the limit.
+      # max-rcpt: 1000
       # Configure SMTP-MIME Decoder
       mime:
         # Decode MIME messages from SMTP transactions
@@ -1057,7 +1099,12 @@ app-layer:
         content-inspect-min-size: 32768
         content-inspect-window: 4096
     imap:
-      enabled: detection-only
+      enabled: yes
+      # Stream reassembly size for IMAP. By default, track it completely.
+      # stream-depth: 0
+      # max-tx: 256
+      # Maximum number of responses per IMAP transaction
+      # max-responses: 4096
     pop3:
       enabled: yes
       detection-ports:
@@ -1147,10 +1194,11 @@ app-layer:
            # Two types: 'deflate', 'lzma', 'both' will decompress deflate and lzma
            # compress-depth:
            # Specifies the maximum amount of data to decompress,
-           # set 0 for unlimited.
+           # set 0 for unlimited. The maximum is 4294967282 bytes.
            # decompress-depth:
-           # Specifies the maximum amount of decompressed data to obtain,
-           # set 0 for unlimited.
+           # Specifies the maximum amount of decompressed data to obtain. The
+           # output buffer grows on demand up to this limit. Set 0 to use the
+           # default limit of 50 MB. The maximum is 2147483640 bytes.
            swf-decompression:
              enabled: no
              type: both
@@ -1179,6 +1227,10 @@ app-layer:
            # Maximum decompressed size with a compression ratio
            # above 2048 (only LZMA can reach this ratio, deflate cannot)
            #compression-bomb-limit: 1 MiB
+           # Maximum times in a single flow a compression bomb is allowed.
+           # If this is reached no more decompression will happen for the
+           # rest of that flow.
+           #compression-bomb-count: 3
            # Maximum time spent decompressing a single transaction in usec
            #decompression-time-limit: 100000
            # Maximum number of live transactions per flow
@@ -1260,7 +1312,7 @@ app-layer:
       enabled: yes
 
     sip:
-      #enabled: yes
+      enabled: yes
 
     ldap:
       tcp:
@@ -1273,9 +1325,23 @@ app-layer:
           dp: 389, 3268
       # Maximum number of live LDAP transactions per flow
       # max-tx: 1024
+      # Maximum number of responses per LDAP transaction
+      # max-responses: 1024
+      # Maximum declared outer content size (in bytes) of a single LDAP
+      # message: a message declaring more is skipped - its declared
+      # bytes are consumed without being buffered - and raises a
+      # message_too_large event; parsing resumes at the next message.
+      # 0 disables the limit; default 1048576
+      # max-message-size: 1048576
 
     mdns:
       enabled: yes
+
+    llmnr:
+      enabled: yes
+      detection-ports:
+        dp: 5355
+        sp: 5355
 
 # Limit for the maximum number of asn1 frames to decode (default 256)
 asn1-max-frames: 256
@@ -1283,9 +1349,12 @@ asn1-max-frames: 256
 # Datasets default settings
 datasets:
   # Default fallback memcap and hashsize values for datasets in case these
-  # were not explicitly defined.
+  # were not explicitly defined. If no memcap is set here, in the dataset's
+  # yaml entry or in the rule, a dataset uses a memcap of 32 MiB, or the
+  # memory in use after loading a file if that is larger. A memcap that is
+  # set also applies while loading, so a file that needs more fails to load.
   defaults:
-    #memcap: 100 MiB
+    #memcap: 32 MiB
     #hashsize: 2048
 
   # Limits for per rule dataset instances to avoid rules using too many
@@ -1338,6 +1407,19 @@ security:
         - /usr/
         - /etc/
         - @e_sysconfdir@
+    # Unix sockets (or directories of sockets) Suricata connects to, such
+    # as EVE unix_stream/unix_dgram or Redis over a unix socket.
+    #unix-sockets:
+    #  - /run/redis/redis.sock
+    # On Linux 6.7+, TCP connect and bind are denied unless the port is
+    # listed here. Needed for example to connect to a Redis server.
+    #network:
+    #  connect:
+    #    tcp:
+    #      - 6379
+    #  bind:
+    #    tcp:
+    #      - 8080
 
   lua:
     # Allow Lua rules. Enabled by default.
@@ -1374,10 +1456,12 @@ security:
 coredump:
   max-dump: unlimited
 
-# If the Suricata box is a router for the sniffed networks, set it to 'router'. If
-# it is a pure sniffing setup, set it to 'sniffer-only'.
-# If set to auto, the variable is internally switched to 'router' in IPS mode
-# and 'sniffer-only' in IDS mode.
+# If Suricata acts as a router for the network, set it to 'router'. If
+# it is a pure sniffing setup, set it to 'sniffer-only'. For 'bridge' setups like
+# AF_PACKET IPS, use 'bridge'.
+# If set to auto, the mode is 'sniffer-only' in IDS mode, and 'router' or 'bridge'
+# for IPS modes, depending on which is used. E.g. AF_PACKET IPS uses the bridge
+# mode, while NFQ uses the router mode.
 # This feature is currently only used by the reject* keywords.
 host-mode: auto
 
@@ -1670,8 +1754,9 @@ flow-timeouts:
 #     memcap-policy: ignore     # The exception policy value can be "drop-flow",
 #                               # "pass-flow", "bypass", "drop-packet", "pass-packet",
 #                               # "reject" or "ignore" default is "ignore"
-#     depth: 1 MiB               # Can be specified in KiB, MiB, GiB.  Just a number
+#     depth: 1 MiB              # Can be specified in KiB, MiB, GiB.  Just a number
 #                               # indicates it's in bytes.
+#                               # 1 MiB is the default when this value is not specified
 #     toserver-chunk-size: 2560 # inspect raw stream in chunks of at least
 #                               # this size.  Can be specified in KiB, MiB, GiB.
 #                               # Just a number indicates it's in bytes.
@@ -1702,7 +1787,9 @@ flow-timeouts:
 #                               # is used in a rule.
 #
 #     max-regions: 8            # maximum number of concurrent regions per streaming buffer
-#                               # defaults to 8, if no configuration was provided. 0 means no limit.
+#                               # defaults to 8, if no configuration was provided.
+#                               # Capped at 256: 0 and larger values are
+#                               # clamped to it, with a warning at startup.
 
 stream:
   memcap: 64 MiB
@@ -1713,11 +1800,14 @@ stream:
   inline: auto                  # auto will use inline mode in IPS mode, yes or no set it statically
   reassembly:
     urgent:
-      policy: oob              # drop, inline, oob (1 byte, see RFC 6093, 3.1), gap
+      policy: oob              # drop, inline, oob (the octet the urgent pointer
+                               # aims at is out of band, RFC 6093 3.1), gap
       oob-limit-policy: drop
     memcap: 256 MiB
     #memcap-policy: ignore
-    depth: 1 MiB                # reassemble 1 MiB into a stream
+    #depth: 1 MiB                # reassemble 1 MiB into a stream
+    #max-region-size: 4 MiB      # max span of a region past a hole; in-order
+                                 # data does not count; 0 means no limit
     toserver-chunk-size: 2560
     toclient-chunk-size: 2560
     randomize-chunk-size: yes
@@ -1780,6 +1870,14 @@ decoder:
   # has put the headers on, like when using netmap driver pickup.
   recursion-level:
     use-for-tracking: true
+  # If your packets sources are tunnels encapsulating the traffic,
+  # you can list here these tunnels and assign identifiers to them.
+  # tunnels:
+  #  - id: 1
+  #    type: erspan2 # or erspan3 or vxlan
+  #    src: 192.168.1.1
+  #    dst: 192.168.1.3
+  #    session: 123
 
 ##
 ## Performance tuning and profiling
@@ -1848,6 +1946,9 @@ detect:
   thresholds:
     hash-size: 16384
     memcap: 16 MiB
+    # Settings for per thread threshold cache.
+    cache:
+      #max-entries: 256
 
   profiling:
     # Log the rules that made it past the prefilter stage, per packet
@@ -1859,6 +1960,9 @@ detect:
       dump-to-disk: false
       include-rules: false      # very verbose
       include-mpm-stats: false
+
+  #flowbits:
+  #  max-per-signature: 8    # maximum number of flowbits keyword usage per signature, minimum value allowed is 1
 
 # Select the multi pattern algorithm you want to run for scan/search the
 # in the engine.
@@ -2226,6 +2330,13 @@ ipfw:
   #
   # ipfw-reinjection-rule-number: 5500
 
+  # Size of the receive buffer of each divert socket, 64kb to 64mb. The
+  # kernel drops diverted packets that don't fit, and Suricata never sees
+  # them. FreeBSD's default of 65636 bytes holds about 43 full-size
+  # packets, which can throttle fast flows. Set the kern.ipc.maxsockbuf
+  # sysctl to at least twice this size. Unset or 0 keeps the kernel
+  # default. It helps in the workers runmode; see the user guide.
+  #buffer-size: 4mb
 
 napatech:
     # When use_all_streams is set to "yes" the initialization code will query
@@ -2336,7 +2447,7 @@ reference-config-file: @e_sysconfdir@reference.config
 # threshold-file: @e_sysconfdir@threshold.config
 
 ##
-## Suricata as a Firewall options (experimental)
+## Suricata as a Firewall options
 ##
 firewall:
   # toggle to enable firewall mode
@@ -2350,7 +2461,25 @@ firewall:
   # in order and rules are applied in that order (per state, see docs)
   #rule-files:
   #  - firewall.rules
+  #
 
+  # Default policies
+  #
+  # Choose a default policy for each firewall hook. A `default-policy` covers
+  # every hook below it, so hooks that are not listed still get a policy.
+  # The most specific setting wins.
+  # DNS example: Drop and alert on all DNS requests that are not allowed in firewall.rules, accept all responses.
+  #
+  #policies:
+  #  default-policy: ["drop:flow"]
+  #  packet:
+  #    filter: ["drop:packet"]
+  #    pre-flow: ["accept:hook"]
+  #  app:
+  #    dns:
+  #      request-started: ["accept:hook"]
+  #      request-complete: ["drop:flow", "alert"]
+  #      response-started: ["accept:tx"]
 
 ##
 ## Include other configs

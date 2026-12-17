@@ -26,6 +26,8 @@
 #include "app-layer-protos.h"
 #include "app-layer-parser.h"
 #include "rust.h"
+#include "util-debug.h"
+#include "util-validate.h"
 
 AppProto g_alproto_max = ALPROTO_MAX_STATIC;
 #define ARRAY_CAP_STEP 16
@@ -37,6 +39,16 @@ typedef struct AppProtoStringTuple {
 } AppProtoStringTuple;
 
 AppProtoStringTuple *g_alproto_strings = NULL;
+
+const char *AppProtoToStringRaw(AppProto alproto)
+{
+    const char *proto_name = NULL;
+    if (alproto < g_alproto_max) {
+        DEBUG_VALIDATE_BUG_ON(g_alproto_strings[alproto].alproto != alproto);
+        proto_name = g_alproto_strings[alproto].str;
+    }
+    return proto_name;
+}
 
 const char *AppProtoToString(AppProto alproto)
 {

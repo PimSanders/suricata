@@ -16,6 +16,7 @@
  */
 
 use crate::common::to_hex;
+use crate::detect::EnumString;
 use core::fmt;
 use nom8::bytes::streaming::take;
 use nom8::combinator::{complete, cond, map};
@@ -129,49 +130,25 @@ pub struct VendorPayload<'a> {
 }
 
 // Attributes inside Transform
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, EnumStringU16, PartialEq)]
 pub enum AttributeType {
     Unknown = 0,
-    EncryptionAlgorithm = 1,
-    HashAlgorithm = 2,
-    AuthenticationMethod = 3,
-    GroupDescription = 4,
-    GroupType = 5,
-    GroupPrime = 6,
-    GroupGeneratorOne = 7,
-    GroupGeneratorTwo = 8,
-    GroupCurveA = 9,
-    GroupCurveB = 10,
-    LifeType = 11,
-    LifeDuration = 12,
-    Prf = 13,
-    KeyLength = 14,
-    FieldSize = 15,
-    GroupOrder = 16,
-}
-
-impl fmt::Display for AttributeType {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            AttributeType::EncryptionAlgorithm => write!(f, "alg_enc"),
-            AttributeType::HashAlgorithm => write!(f, "alg_hash"),
-            AttributeType::AuthenticationMethod => write!(f, "alg_auth"),
-            AttributeType::GroupDescription => write!(f, "alg_dh"),
-            AttributeType::GroupType => write!(f, "sa_group_type"),
-            AttributeType::GroupPrime => write!(f, "sa_group_prime"),
-            AttributeType::GroupGeneratorOne => write!(f, "sa_group_generator_one"),
-            AttributeType::GroupGeneratorTwo => write!(f, "sa_group_generator_two"),
-            AttributeType::GroupCurveA => write!(f, "sa_group_curve_a"),
-            AttributeType::GroupCurveB => write!(f, "sa_group_curve_b"),
-            AttributeType::LifeType => write!(f, "sa_life_type"),
-            AttributeType::LifeDuration => write!(f, "sa_life_duration"),
-            AttributeType::Prf => write!(f, "alg_prf"),
-            AttributeType::KeyLength => write!(f, "sa_key_length"),
-            AttributeType::FieldSize => write!(f, "sa_field_size"),
-            AttributeType::GroupOrder => write!(f, "sa_group_order"),
-            _ => write!(f, "unknown"),
-        }
-    }
+    AlgEnc = 1,
+    AlgHash = 2,
+    AlgAuth = 3,
+    AlgDh = 4,
+    SaGroupType = 5,
+    SaGroupPrime = 6,
+    SaGroupGeneratorOne = 7,
+    SaGroupGeneratorTwo = 8,
+    SaGroupCurveA = 9,
+    SaGroupCurveB = 10,
+    SaLifeType = 11,
+    SaLifeDuration = 12,
+    AlgPrf = 13,
+    SaKeyLength = 14,
+    SaFieldSize = 15,
+    SaGroupOrder = 16,
 }
 
 #[derive(Debug, Clone)]
@@ -281,7 +258,8 @@ pub fn parse_security_association(i: &[u8]) -> IResult<&[u8], SecurityAssociatio
     let (i, situation) = cond(domain_of_interpretation == 1, take(4_usize)).parse(i)?;
     let (i, data) = cond(domain_of_interpretation == 1 && start_i.len() >= 8, |b| {
         take(start_i.len() - 8).parse(b)
-    }).parse(i)?;
+    })
+    .parse(i)?;
     Ok((
         i,
         SecurityAssociationPayload {
@@ -306,7 +284,8 @@ pub fn parse_proposal(i: &[u8]) -> IResult<&[u8], ProposalPayload<'_>> {
     let (i, spi) = take(spi_size as usize)(i)?;
     let (i, payload_data) = cond((start_i.len() - 4) >= usize::from(spi_size), |b| {
         take((start_i.len() - 4) - spi_size as usize).parse(b)
-    }).parse(i)?;
+    })
+    .parse(i)?;
     let payload = ProposalPayload {
         _proposal_number: proposal_number,
         _proposal_type: proposal_type,
@@ -335,28 +314,6 @@ pub fn parse_transform(i: &[u8], length: u16) -> IResult<&[u8], TransformPayload
 
 pub fn parse_vendor_id(i: &[u8], length: u16) -> IResult<&[u8], VendorPayload<'_>> {
     map(take(length), |v| VendorPayload { vendor_id: v }).parse(i)
-}
-
-fn get_attribute_type(v: u16) -> AttributeType {
-    match v {
-        1 => AttributeType::EncryptionAlgorithm,
-        2 => AttributeType::HashAlgorithm,
-        3 => AttributeType::AuthenticationMethod,
-        4 => AttributeType::GroupDescription,
-        5 => AttributeType::GroupType,
-        6 => AttributeType::GroupPrime,
-        7 => AttributeType::GroupGeneratorOne,
-        8 => AttributeType::GroupGeneratorTwo,
-        9 => AttributeType::GroupCurveA,
-        10 => AttributeType::GroupCurveB,
-        11 => AttributeType::LifeType,
-        12 => AttributeType::LifeDuration,
-        13 => AttributeType::Prf,
-        14 => AttributeType::KeyLength,
-        15 => AttributeType::FieldSize,
-        16 => AttributeType::GroupOrder,
-        _ => AttributeType::Unknown,
-    }
 }
 
 fn get_encryption_algorithm(v: u16) -> AttributeValue {
@@ -448,10 +405,17 @@ pub fn parse_sa_attribute(i: &[u8]) -> IResult<&[u8], Vec<SaAttribute>> {
         let (i, variable_attribute_value) = cond(
             format.0 == 0 && attribute_length_or_value != 4,
             take(attribute_length_or_value),
-        ).parse(i)?;
+        )
+        .parse(i)?;
+        let at = AttributeType::from_u(format.1);
+        let attribute_type = if let Some(a) = at {
+            a
+        } else {
+            AttributeType::Unknown
+        };
         let attr = SaAttribute {
             attribute_format: format.0,
-            attribute_type: get_attribute_type(format.1),
+            attribute_type,
             attribute_value: match format.1 {
                 1 => get_encryption_algorithm(attribute_length_or_value),
                 2 => get_hash_algorithm(attribute_length_or_value),
@@ -470,8 +434,7 @@ pub fn parse_sa_attribute(i: &[u8]) -> IResult<&[u8], Vec<SaAttribute>> {
                 _ => None,
             },
             hex_value: match format.0 {
-                0 => variable_attribute_value
-                    .map(to_hex),
+                0 => variable_attribute_value.map(to_hex),
                 _ => None,
             },
         };
@@ -489,7 +452,8 @@ pub fn parse_ikev1_payload_list(i: &[u8]) -> IResult<&[u8], Vec<IsakmpPayload<'_
         let (i, next_payload) = be_u8(i)?;
         let (i, reserved) = be_u8(i)?;
         let (i, payload_length) = be_u16(i)?;
-        let (i, payload_data) = cond(payload_length >= 4, |b| take(payload_length - 4).parse(b)).parse(i)?;
+        let (i, payload_data) =
+            cond(payload_length >= 4, |b| take(payload_length - 4).parse(b)).parse(i)?;
         Ok((
             i,
             IsakmpPayload {
@@ -544,35 +508,25 @@ pub fn parse_payload(
 ) -> Result<(), ()> {
     payload_types.insert(payload_type);
 
-    let element = num::FromPrimitive::from_u8(payload_type);
+    let element = num_traits::FromPrimitive::from_u8(payload_type);
     match element {
         Some(IsakmpPayloadType::SecurityAssociation) => {
             if parse_security_association_payload(
                 data,
                 data_length,
                 domain_of_interpretation,
-                key_exchange,
-                nonce,
                 transforms,
-                vendor_ids,
                 payload_types,
-            ).is_err() {
+            )
+            .is_err()
+            {
                 SCLogDebug!("Error parsing SecurityAssociation");
                 return Err(());
             }
             Ok(())
         }
         Some(IsakmpPayloadType::Proposal) => {
-            if parse_proposal_payload(
-                data,
-                data_length,
-                domain_of_interpretation,
-                key_exchange,
-                nonce,
-                transforms,
-                vendor_ids,
-                payload_types,
-            ).is_err() {
+            if parse_proposal_payload(data, data_length, transforms, payload_types).is_err() {
                 SCLogDebug!("Error parsing Proposal");
                 return Err(());
             }
@@ -612,31 +566,32 @@ pub fn parse_payload(
 }
 
 fn parse_proposal_payload(
-    data: &[u8], data_length: u16, domain_of_interpretation: &mut Option<u32>,
-    key_exchange: &mut Vec<u8>, nonce: &mut Vec<u8>, transforms: &mut Vec<Vec<SaAttribute>>,
-    vendor_ids: &mut Vec<String>, payload_types: &mut HashSet<u8>,
+    data: &[u8], data_length: u16, transforms: &mut Vec<Vec<SaAttribute>>,
+    payload_types: &mut HashSet<u8>,
 ) -> Result<(), ()> {
     match parse_proposal(&data[0..data_length as usize]) {
         Ok((_rem, payload)) => {
-            let mut cur_payload_type = IsakmpPayloadType::Transform as u8;
             match parse_ikev1_payload_list(payload.data) {
                 Ok((_, payload_list)) => {
                     for isakmp_payload in payload_list {
-                        if parse_payload(
-                            cur_payload_type,
-                            isakmp_payload.data,
-                            isakmp_payload.data.len() as u16,
-                            domain_of_interpretation,
-                            key_exchange,
-                            nonce,
-                            transforms,
-                            vendor_ids,
-                            payload_types,
-                        ).is_err() {
-                            SCLogDebug!("Error parsing transform payload");
-                            return Err(());
+                        payload_types.insert(IsakmpPayloadType::Transform as u8);
+                        if let Ok((_rem, payload)) =
+                            parse_transform(isakmp_payload.data, isakmp_payload.data.len() as u16)
+                        {
+                            if let Ok((_, attribute_list)) =
+                                parse_sa_attribute(payload.sa_attributes)
+                            {
+                                transforms.push(attribute_list);
+                            }
                         }
-                        cur_payload_type = isakmp_payload.payload_header.next_payload;
+                        if isakmp_payload.payload_header.next_payload
+                            != IsakmpPayloadType::Transform as u8
+                        {
+                            // RFC 2408: section 3.6
+                            // This field MUST only contain the value "3" or "0".
+                            // do not try to parse other values as it would lead to recursion
+                            return Ok(());
+                        }
                     }
                     Ok(())
                 }
@@ -660,34 +615,37 @@ fn parse_proposal_payload(
 
 fn parse_security_association_payload(
     data: &[u8], data_length: u16, domain_of_interpretation: &mut Option<u32>,
-    key_exchange: &mut Vec<u8>, nonce: &mut Vec<u8>, transforms: &mut Vec<Vec<SaAttribute>>,
-    vendor_ids: &mut Vec<String>, payload_types: &mut HashSet<u8>,
+    transforms: &mut Vec<Vec<SaAttribute>>, payload_types: &mut HashSet<u8>,
 ) -> Result<(), ()> {
     match parse_security_association(&data[0..data_length as usize]) {
         Ok((_rem, payload)) => {
             *domain_of_interpretation = Some(payload.domain_of_interpretation);
             if payload.domain_of_interpretation == 1 {
                 // 1 is assigned to IPsec DOI
-                let mut cur_payload_type = IsakmpPayloadType::Proposal as u8;
                 if let Some(p_data) = payload.data {
                     match parse_ikev1_payload_list(p_data) {
                         Ok((_, payload_list)) => {
                             for isakmp_payload in payload_list {
-                                if parse_payload(
-                                    cur_payload_type,
+                                payload_types.insert(IsakmpPayloadType::Proposal as u8);
+                                if parse_proposal_payload(
                                     isakmp_payload.data,
                                     isakmp_payload.data.len() as u16,
-                                    domain_of_interpretation,
-                                    key_exchange,
-                                    nonce,
                                     transforms,
-                                    vendor_ids,
                                     payload_types,
-                                ).is_err() {
+                                )
+                                .is_err()
+                                {
                                     SCLogDebug!("Error parsing proposal payload");
                                     return Err(());
                                 }
-                                cur_payload_type = isakmp_payload.payload_header.next_payload;
+                                if isakmp_payload.payload_header.next_payload
+                                    != IsakmpPayloadType::Proposal as u8
+                                {
+                                    // RFC 2408: section 3.5
+                                    // This field MUST only contain the value "2" or "0".
+                                    // do not try to parse other values as it would lead to recursion
+                                    return Ok(());
+                                }
                             }
                         }
                         Err(Err::Incomplete(_)) => {

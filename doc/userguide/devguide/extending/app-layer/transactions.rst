@@ -72,8 +72,8 @@ Rule Matching
 
 Transaction progress is also used for certain keywords to know what is the minimum state before we can expect a match: until that, Suricata won't even try to look for the patterns.
 
-As seen in ``DetectAppLayerMpmRegister`` that has ``int progress`` as parameter, and ``DetectAppLayerInspectEngineRegister``, which expects ``int tx_min_progress``, for instance. In the code snippet,
-``HTTP2StateDataClient``, ``HTTP2StateDataServer`` and ``0`` are the values passed to the functions - in the last
+As seen in ``DetectAppLayerMpmRegister`` that has ``int progress`` as parameter, and ``DetectAppLayerInspectEngineRegister``, which expects ``uint8_t tx_min_progress``, for instance. In the code snippet,
+``HTTP2ProgData`` and ``0`` are the values passed to the functions - in the last
 example, for ``FTPDATA``,
 the existence of a transaction implies that a file is being transferred. Hence the ``0`` value.
 
@@ -86,14 +86,14 @@ the existence of a transaction implies that a file is being transferred. Hence t
         .
         DetectAppLayerMpmRegister("file_data", SIG_FLAG_TOSERVER, 2,
                 PrefilterMpmFiledataRegister, NULL,
-                ALPROTO_HTTP2, HTTP2StateDataClient);
+                ALPROTO_HTTP2, HTTP2ProgData);
         DetectAppLayerMpmRegister("file_data", SIG_FLAG_TOCLIENT, 2,
                 PrefilterMpmFiledataRegister, NULL,
-                ALPROTO_HTTP2, HTTP2StateDataServer);
+                ALPROTO_HTTP2, HTTP2ProgData);
         .
         .
         DetectAppLayerInspectEngineRegister("file_data",
-            ALPROTO_HTTP2, SIG_FLAG_TOCLIENT, HTTP2StateDataServer,
+            ALPROTO_HTTP2, SIG_FLAG_TOCLIENT, HTTP2ProgData,
             DetectEngineInspectFiledata, NULL);
         DetectAppLayerInspectEngineRegister(
                 "file_data", ALPROTO_FTPDATA, SIG_FLAG_TOSERVER, 0, DetectEngineInspectFiledata, NULL);
@@ -120,6 +120,12 @@ This is controlled by implementing progress states. In Suricata, those will be e
 progresses. A state will start at 0. The higher its value, the closer the transaction would be to completion. Due to how
 the engine tracks detection across states, there is an upper limit of 48 to the state progress (it must be < 48).
 
+Entering a state does not imply that the state's data is present: a state is entered when the unit it names starts
+being parsed, and the data (buffers, extracted fields) exists only once the unit has been fully parsed. Keywords
+reading that data must tolerate the unit still arriving - buffer keywords bail out when the buffer's GetData
+callback reports the buffer unavailable, and keywords reading extracted fields must gate on the field being
+present rather than assume the state implies the data.
+
 The engine interacts with transactions' state using a set of callbacks the parser registers. State is defined per flow direction (``STREAM_TOSERVER`` / ``STREAM_TOCLIENT``).
 
 In Summary - Transactions and State
@@ -142,10 +148,10 @@ Code snippet from: rust/src/ssh/ssh.rs:
 .. code-block:: rust
 
     pub enum SSHConnectionState {
-        SshStateInProgress = 0,
-        SshStateBannerWaitEol = 1,
-        SshStateBannerDone = 2,
-        SshStateFinished = 3,
+        SshStateBanner = 0,
+        SshStateKex = 1,
+        SshStateSession = 2,
+        SshStateDone = 3,
     }
 
 From src/app-layer-ftp.h:
@@ -211,8 +217,8 @@ rust/src/ssh/ssh.rs:
 
 .. code-block:: rust
 
-    tx_comp_st_ts: SSHConnectionState::SshStateFinished as i32,
-    tx_comp_st_tc: SSHConnectionState::SshStateFinished as i32,
+    tx_comp_st_ts: SSHConnectionState::SshStateDone as i32,
+    tx_comp_st_tc: SSHConnectionState::SshStateDone as i32,
 
 In C, callback usage would be as follows:
 

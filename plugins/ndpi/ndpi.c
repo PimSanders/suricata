@@ -1,4 +1,4 @@
-/* Copyright (C) 2024-2025 Open Information Security Foundation
+/* Copyright (C) 2024-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -24,6 +24,7 @@
 
 #include "detect-engine-helper.h"
 #include "detect-parse.h"
+#include "flow.h"
 #include "flow-callbacks.h"
 #include "flow-storage.h"
 #include "output-eve.h"
@@ -33,8 +34,8 @@
 
 #include "ndpi_api.h"
 
-static ThreadStorageId thread_storage_id = { .id = -1 };
-static FlowStorageId flow_storage_id = { .id = -1 };
+static SCThreadStorageId thread_storage_id = { .id = -1 };
+static SCFlowStorageId flow_storage_id = { .id = -1 };
 static int ndpi_protocol_keyword_id = -1;
 static int ndpi_risk_keyword_id = -1;
 
@@ -58,67 +59,103 @@ typedef struct DetectnDPIRiskData_ {
     bool negated;
 } DetectnDPIRiskData;
 
+/**
+ * Safe helper to get nDPI thread context. Returns NULL if storage
+ * is not available (e.g. thread storage not yet initialized).
+ */
+static inline struct NdpiThreadContext *NdpiGetThreadContext(ThreadVars *tv)
+{
+    if (unlikely(tv == NULL || thread_storage_id.id < 0))
+        return NULL;
+    return SCThreadGetStorageById(tv, thread_storage_id);
+}
+
+/**
+ * Safe helper to get nDPI flow context. Returns NULL if the flow
+ * context is not available.
+ */
+static inline struct NdpiFlowContext *NdpiGetFlowContext(const Flow *f)
+{
+    if (unlikely(f == NULL || flow_storage_id.id < 0))
+        return NULL;
+    return SCFlowGetStorageById(f, flow_storage_id);
+}
+
 static void ThreadStorageFree(void *ptr)
 {
     SCLogDebug("Free'ing nDPI thread storage");
     struct NdpiThreadContext *context = ptr;
-    ndpi_exit_detection_module(context->ndpi);
+    if (context == NULL)
+        return;
+    if (context->ndpi != NULL)
+        ndpi_exit_detection_module(context->ndpi);
     SCFree(context);
 }
 
 static void FlowStorageFree(void *ptr)
 {
     struct NdpiFlowContext *ctx = ptr;
-    ndpi_flow_free(ctx->ndpi_flow);
+    if (ctx == NULL)
+        return;
+    if (ctx->ndpi_flow != NULL)
+        ndpi_flow_free(ctx->ndpi_flow);
     SCFree(ctx);
 }
 
 static void OnFlowInit(ThreadVars *tv, Flow *f, const Packet *p, void *_data)
 {
+    if (unlikely(f == NULL))
+        return;
+
     struct NdpiFlowContext *flowctx = SCCalloc(1, sizeof(*flowctx));
     if (flowctx == NULL) {
-        FatalError("Failed to allocate nDPI flow context");
+        SCLogDebug("Failed to allocate nDPI flow context");
+        return;
     }
 
     flowctx->ndpi_flow = ndpi_flow_malloc(SIZEOF_FLOW_STRUCT);
     if (flowctx->ndpi_flow == NULL) {
-        FatalError("Failed to allocate nDPI flow");
+        SCLogDebug("Failed to allocate nDPI flow");
+        SCFree(flowctx);
+        return;
     }
 
     memset(flowctx->ndpi_flow, 0, SIZEOF_FLOW_STRUCT);
     flowctx->detection_completed = false;
-    FlowSetStorageById(f, flow_storage_id, flowctx);
+    if (SCFlowSetStorageById(f, flow_storage_id, flowctx) != 0) {
+        SCLogDebug("Failed to set nDPI flow storage");
+        FlowStorageFree(flowctx);
+    }
 }
 
 static void OnFlowUpdate(ThreadVars *tv, Flow *f, Packet *p, void *_data)
 {
-    struct NdpiThreadContext *threadctx = ThreadGetStorageById(tv, thread_storage_id);
-    struct NdpiFlowContext *flowctx = FlowGetStorageById(f, flow_storage_id);
-    uint16_t ip_len = 0;
-    void *ip_ptr = NULL;
-
-    if (!threadctx->ndpi || !flowctx->ndpi_flow) {
-        return;
-    }
+    const uint8_t flow_proto = SCFlowGetIPProtocol(f);
 
     /* Ignore packets that have a different protocol than the
      * flow. This can happen with ICMP unreachable packets. */
-    if (p->proto != f->proto) {
+    if (SCPacketGetIPProto(p) != flow_proto) {
         return;
     }
 
-    if (PacketIsIPv4(p)) {
-        const IPV4Hdr *ip4h = PacketGetIPv4(p);
-        ip_len = IPV4_GET_RAW_IPLEN(ip4h);
-        ip_ptr = (void *)PacketGetIPv4(p);
-    } else if (PacketIsIPv6(p)) {
-        const IPV6Hdr *ip6h = PacketGetIPv6(p);
-        ip_len = IPV6_HEADER_LEN + IPV6_GET_RAW_PLEN(ip6h);
-        ip_ptr = (void *)PacketGetIPv6(p);
-    }
+    uint32_t ip_len = 0;
+    struct NdpiThreadContext *threadctx = NdpiGetThreadContext(tv);
+    struct NdpiFlowContext *flowctx = NdpiGetFlowContext(f);
+
+    if (threadctx == NULL || threadctx->ndpi == NULL)
+        return;
+    if (flowctx == NULL || flowctx->ndpi_flow == NULL)
+        return;
+    const enum PacketL3Types l3_type = SCPacketGetL3Type(p);
+    if (l3_type != PACKET_L3_IPV4 && l3_type != PACKET_L3_IPV6)
+        return;
+
+    const uint8_t *ip_ptr = SCPacketGetL3(p, &ip_len);
 
     if (!flowctx->detection_completed && ip_ptr != NULL && ip_len > 0) {
-        uint64_t time_ms = ((uint64_t)p->ts.secs) * 1000 + p->ts.usecs / 1000;
+        uint64_t secs = 0, usecs = 0;
+        SCPacketGetTimeAsParts(p, &secs, &usecs);
+        uint64_t time_ms = secs * 1000 + usecs / 1000;
 
         SCLogDebug("Performing nDPI detection...");
 
@@ -131,9 +168,10 @@ static void OnFlowUpdate(ThreadVars *tv, Flow *f, Packet *p, void *_data)
                     flowctx->detection_completed = true;
             }
         } else {
-            uint16_t max_num_pkts = (f->proto == IPPROTO_UDP) ? 8 : 24;
+            uint16_t max_num_pkts = (flow_proto == IPPROTO_UDP) ? 8 : 24;
 
-            if ((f->todstpktcnt + f->tosrcpktcnt) > max_num_pkts) {
+            if ((SCFlowGetToServerPacketCount(f) + SCFlowGetToClientPacketCount(f)) >
+                    max_num_pkts) {
                 uint8_t proto_guessed;
 
                 flowctx->detected_l7_protocol =
@@ -175,17 +213,27 @@ static void OnThreadInit(ThreadVars *tv, void *_data)
     NDPI_BITMASK_SET_ALL(protos);
     ndpi_set_protocol_detection_bitmask2(context->ndpi, &protos);
     ndpi_finalize_initialization(context->ndpi);
-    ThreadSetStorageById(tv, thread_storage_id, context);
+    SCThreadSetStorageById(tv, thread_storage_id, context);
 }
 
 static int DetectnDPIProtocolPacketMatch(
         DetectEngineThreadCtx *det_ctx, Packet *p, const Signature *s, const SigMatchCtx *ctx)
 {
-    const Flow *f = p->flow;
-    struct NdpiFlowContext *flowctx = FlowGetStorageById(f, flow_storage_id);
-    const DetectnDPIProtocolData *data = (const DetectnDPIProtocolData *)ctx;
-
     SCEnter();
+
+    const Flow *f = SCPacketGetFlow(p);
+    if (f == NULL) {
+        SCLogDebug("packet %" PRIu64 ": no flow", PcapPacketCntGet(p));
+        SCReturnInt(0);
+    }
+
+    struct NdpiFlowContext *flowctx = NdpiGetFlowContext(f);
+    if (flowctx == NULL) {
+        SCLogDebug("packet %" PRIu64 ": no flowctx", PcapPacketCntGet(p));
+        SCReturnInt(0);
+    }
+
+    const DetectnDPIProtocolData *data = (const DetectnDPIProtocolData *)ctx;
 
     /* if the sig is PD-only we only match when PD packet flags are set */
     /*
@@ -198,11 +246,6 @@ static int DetectnDPIProtocolPacketMatch(
 
     if (!flowctx->detection_completed) {
         SCLogDebug("packet %" PRIu64 ": ndpi protocol not yet detected", PcapPacketCntGet(p));
-        SCReturnInt(0);
-    }
-
-    if (f == NULL) {
-        SCLogDebug("packet %" PRIu64 ": no flow", PcapPacketCntGet(p));
         SCReturnInt(0);
     }
 
@@ -274,20 +317,19 @@ static bool nDPIProtocolDataHasConflicts(
 
 static int DetectnDPIProtocolSetup(DetectEngineCtx *de_ctx, Signature *s, const char *arg)
 {
-    DetectnDPIProtocolData *data = DetectnDPIProtocolParse(arg, s->init_data->negated);
+    DetectnDPIProtocolData *data = DetectnDPIProtocolParse(arg, SCDetectSetupSignatureIsNegated(s));
     if (data == NULL)
         goto error;
 
-    SigMatch *tsm = s->init_data->smlists[DETECT_SM_LIST_MATCH];
-    for (; tsm != NULL; tsm = tsm->next) {
-        if (tsm->type == ndpi_protocol_keyword_id) {
-            const DetectnDPIProtocolData *them = (const DetectnDPIProtocolData *)tsm->ctx;
+    const SigMatch *tsm =
+            SCDetectSignatureGetLastSMByType(s, DETECT_SM_LIST_MATCH, ndpi_protocol_keyword_id);
+    for (; tsm != NULL; tsm = SCSigMatchGetPrevByType(tsm, ndpi_protocol_keyword_id)) {
+        const DetectnDPIProtocolData *them = (const DetectnDPIProtocolData *)SCSigMatchGetCtx(tsm);
 
-            if (nDPIProtocolDataHasConflicts(data, them)) {
-                SCLogError("can't mix "
-                           "positive ndpi-protocol match with negated");
-                goto error;
-            }
+        if (nDPIProtocolDataHasConflicts(data, them)) {
+            SCLogError("can't mix "
+                       "positive ndpi-protocol match with negated");
+            goto error;
         }
     }
 
@@ -311,19 +353,29 @@ static void DetectnDPIProtocolFree(DetectEngineCtx *de_ctx, void *ptr)
 static int DetectnDPIRiskPacketMatch(
         DetectEngineThreadCtx *det_ctx, Packet *p, const Signature *s, const SigMatchCtx *ctx)
 {
-    const Flow *f = p->flow;
-    struct NdpiFlowContext *flowctx = FlowGetStorageById(f, flow_storage_id);
-    const DetectnDPIRiskData *data = (const DetectnDPIRiskData *)ctx;
-
     SCEnter();
+
+    const Flow *f = SCPacketGetFlow(p);
+    if (f == NULL) {
+        SCLogDebug("packet %" PRIu64 ": no flow", PcapPacketCntGet(p));
+        SCReturnInt(0);
+    }
+
+    struct NdpiFlowContext *flowctx = NdpiGetFlowContext(f);
+    if (flowctx == NULL) {
+        SCLogDebug("packet %" PRIu64 ": no flowctx", PcapPacketCntGet(p));
+        SCReturnInt(0);
+    }
+
+    const DetectnDPIRiskData *data = (const DetectnDPIRiskData *)ctx;
 
     if (!flowctx->detection_completed) {
         SCLogDebug("packet %" PRIu64 ": ndpi risks not yet detected", PcapPacketCntGet(p));
         SCReturnInt(0);
     }
 
-    if (f == NULL) {
-        SCLogDebug("packet %" PRIu64 ": no flow", PcapPacketCntGet(p));
+    if (flowctx->ndpi_flow == NULL) {
+        SCLogDebug("packet %" PRIu64 ": ndpi_flow is NULL", PcapPacketCntGet(p));
         SCReturnInt(0);
     }
 
@@ -372,6 +424,7 @@ static DetectnDPIRiskData *DetectnDPIRiskParse(const char *arg, bool negate)
                     SCLogError("unrecognized risk '%s', "
                                "please check ndpiReader -H for valid risk codes",
                             token);
+                    SCFree(dup);
                     return NULL;
                 }
                 NDPI_SET_BIT(risk_mask, risk_id);
@@ -403,20 +456,19 @@ static bool nDPIRiskDataHasConflicts(const DetectnDPIRiskData *us, const Detectn
 
 static int DetectnDPIRiskSetup(DetectEngineCtx *de_ctx, Signature *s, const char *arg)
 {
-    DetectnDPIRiskData *data = DetectnDPIRiskParse(arg, s->init_data->negated);
+    DetectnDPIRiskData *data = DetectnDPIRiskParse(arg, SCDetectSetupSignatureIsNegated(s));
     if (data == NULL)
         goto error;
 
-    SigMatch *tsm = s->init_data->smlists[DETECT_SM_LIST_MATCH];
-    for (; tsm != NULL; tsm = tsm->next) {
-        if (tsm->type == ndpi_risk_keyword_id) {
-            const DetectnDPIRiskData *them = (const DetectnDPIRiskData *)tsm->ctx;
+    const SigMatch *tsm =
+            SCDetectSignatureGetLastSMByType(s, DETECT_SM_LIST_MATCH, ndpi_risk_keyword_id);
+    for (; tsm != NULL; tsm = SCSigMatchGetPrevByType(tsm, ndpi_risk_keyword_id)) {
+        const DetectnDPIRiskData *them = (const DetectnDPIRiskData *)SCSigMatchGetCtx(tsm);
 
-            if (nDPIRiskDataHasConflicts(data, them)) {
-                SCLogError("can't mix "
-                           "positive ndpi-risk match with negated");
-                goto error;
-            }
+        if (nDPIRiskDataHasConflicts(data, them)) {
+            SCLogError("can't mix "
+                       "positive ndpi-risk match with negated");
+            goto error;
         }
     }
 
@@ -444,57 +496,72 @@ static void EveCallback(ThreadVars *tv, const Packet *p, Flow *f, SCJsonBuilder 
         return;
     }
 
-    struct NdpiThreadContext *threadctx = ThreadGetStorageById(tv, thread_storage_id);
-    struct NdpiFlowContext *flowctx = FlowGetStorageById(f, flow_storage_id);
+    struct NdpiThreadContext *threadctx = NdpiGetThreadContext(tv);
+    if (threadctx == NULL || threadctx->ndpi == NULL) {
+        return;
+    }
+
+    struct NdpiFlowContext *flowctx = NdpiGetFlowContext(f);
+    if (flowctx == NULL || flowctx->ndpi_flow == NULL) {
+        return;
+    }
+
     ndpi_serializer serializer;
     char *buffer;
     uint32_t buffer_len;
 
     SCLogDebug("EveCallback: tv=%p, p=%p, f=%p", tv, p, f);
 
-    ndpi_init_serializer(&serializer, ndpi_serialization_format_inner_json);
+    if (ndpi_init_serializer(&serializer, ndpi_serialization_format_inner_json) != 0) {
+        SCLogDebug("Failed to initialize nDPI serializer");
+        return;
+    }
 
     /* Use ndpi_dpi2json to get a JSON with nDPI metadata */
     ndpi_dpi2json(threadctx->ndpi, flowctx->ndpi_flow, flowctx->detected_l7_protocol, &serializer);
 
     buffer = ndpi_serializer_get_buffer(&serializer, &buffer_len);
 
-    /* Inject the nDPI JSON to the JsonBuilder */
-    SCJbSetFormatted(jb, buffer);
+    if (buffer != NULL && buffer_len > 0) {
+        /* Inject the nDPI JSON to the JsonBuilder */
+        SCJbSetFormatted(jb, buffer);
+    }
 
     ndpi_term_serializer(&serializer);
 }
 
 static void NdpInitRiskKeyword(void)
 {
-    /* SCSigTableAppLiteElmt and SCDetectHelperKeywordRegister don't yet
-     * support all the fields required to register the nDPI keywords,
-     * missing the (packet) Match callback,
-     * so we'll just register with an empty keyword specifier to get
-     * the ID, then fill in the ID. */
-    ndpi_protocol_keyword_id = SCDetectHelperNewKeywordId();
+    const SCSigTableAppLiteElmt protocol_kw = {
+        .name = "ndpi-protocol",
+        .desc = "match on the detected nDPI protocol",
+        .url = "/rules/ndpi-protocol.html",
+        .flags = SIGMATCH_QUOTES_OPTIONAL | SIGMATCH_HANDLE_NEGATION,
+        .Setup = DetectnDPIProtocolSetup,
+        .Free = DetectnDPIProtocolFree,
+    };
+    ndpi_protocol_keyword_id = SCDetectHelperKeywordRegister(&protocol_kw);
+    if (ndpi_protocol_keyword_id == UINT16_MAX) {
+        FatalError("Failed to register ndpi-protocol keyword");
+    }
+    SCDetectHelperKeywordPacketMatchRegister(
+            ndpi_protocol_keyword_id, DetectnDPIProtocolPacketMatch);
     SCLogDebug("Registered new ndpi-protocol keyword with ID %" PRIu32, ndpi_protocol_keyword_id);
 
-    sigmatch_table[ndpi_protocol_keyword_id].name = "ndpi-protocol";
-    sigmatch_table[ndpi_protocol_keyword_id].desc = "match on the detected nDPI protocol";
-    sigmatch_table[ndpi_protocol_keyword_id].url = "/rules/ndpi-protocol.html";
-    sigmatch_table[ndpi_protocol_keyword_id].Match = DetectnDPIProtocolPacketMatch;
-    sigmatch_table[ndpi_protocol_keyword_id].Setup = DetectnDPIProtocolSetup;
-    sigmatch_table[ndpi_protocol_keyword_id].Free = DetectnDPIProtocolFree;
-    sigmatch_table[ndpi_protocol_keyword_id].flags =
-            (SIGMATCH_QUOTES_OPTIONAL | SIGMATCH_HANDLE_NEGATION);
-
-    ndpi_risk_keyword_id = SCDetectHelperNewKeywordId();
+    const SCSigTableAppLiteElmt risk_kw = {
+        .name = "ndpi-risk",
+        .desc = "match on the detected nDPI risk",
+        .url = "/rules/ndpi-risk.html",
+        .flags = SIGMATCH_QUOTES_OPTIONAL | SIGMATCH_HANDLE_NEGATION,
+        .Setup = DetectnDPIRiskSetup,
+        .Free = DetectnDPIRiskFree,
+    };
+    ndpi_risk_keyword_id = SCDetectHelperKeywordRegister(&risk_kw);
+    if (ndpi_risk_keyword_id == UINT16_MAX) {
+        FatalError("Failed to register ndpi-risk keyword");
+    }
+    SCDetectHelperKeywordPacketMatchRegister(ndpi_risk_keyword_id, DetectnDPIRiskPacketMatch);
     SCLogDebug("Registered new ndpi-risk keyword with ID %" PRIu32, ndpi_risk_keyword_id);
-
-    sigmatch_table[ndpi_risk_keyword_id].name = "ndpi-risk";
-    sigmatch_table[ndpi_risk_keyword_id].desc = "match on the detected nDPI risk";
-    sigmatch_table[ndpi_risk_keyword_id].url = "/rules/ndpi-risk.html";
-    sigmatch_table[ndpi_risk_keyword_id].Match = DetectnDPIRiskPacketMatch;
-    sigmatch_table[ndpi_risk_keyword_id].Setup = DetectnDPIRiskSetup;
-    sigmatch_table[ndpi_risk_keyword_id].Free = DetectnDPIRiskFree;
-    sigmatch_table[ndpi_risk_keyword_id].flags =
-            (SIGMATCH_QUOTES_OPTIONAL | SIGMATCH_HANDLE_NEGATION);
 }
 
 static void NdpiInit(void)
@@ -502,13 +569,13 @@ static void NdpiInit(void)
     SCLogDebug("Initializing nDPI plugin");
 
     /* Register thread storage. */
-    thread_storage_id = ThreadStorageRegister("ndpi", sizeof(void *), NULL, ThreadStorageFree);
+    thread_storage_id = SCThreadStorageRegister("ndpi", ThreadStorageFree);
     if (thread_storage_id.id < 0) {
         FatalError("Failed to register nDPI thread storage");
     }
 
     /* Register flow storage. */
-    flow_storage_id = FlowStorageRegister("ndpi", sizeof(void *), NULL, FlowStorageFree);
+    flow_storage_id = SCFlowStorageRegister("ndpi", FlowStorageFree);
     if (flow_storage_id.id < 0) {
         FatalError("Failed to register nDPI flow storage");
     }

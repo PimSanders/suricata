@@ -1,4 +1,4 @@
-/* Copyright (C) 2013-2024 Open Information Security Foundation
+/* Copyright (C) 2013-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -22,12 +22,12 @@
 
 #include "suricata-common.h"
 #include "runmode-unittests.h"
-#include "util-unittest.h"
 
 #include "util-debug.h"
 #ifdef UNITTESTS
 #include "detect-parse.h"
 #include "detect-engine.h"
+#include "util-plugin.h"
 #include "detect-engine-alert.h"
 #include "detect-engine-address.h"
 #include "detect-engine-proto.h"
@@ -35,7 +35,6 @@
 #include "detect-engine-mpm.h"
 #include "detect-engine-sigorder.h"
 #include "detect-engine-payload.h"
-#include "detect-engine-dcepayload.h"
 #include "detect-engine-state.h"
 #include "detect-engine-tag.h"
 #include "detect-fast-pattern.h"
@@ -44,6 +43,7 @@
 #include "flow-manager.h"
 #include "flow-var.h"
 #include "flow-bit.h"
+#include "tm-threads.h"
 #include "pkt-var.h"
 
 #include "host.h"
@@ -70,7 +70,7 @@
 #include "util-cidr.h"
 #include "util-coredump-config.h"
 #include "util-unittest-helper.h"
-#include "util-time.h"
+#include "util-logopenfile.h"
 #include "util-rule-vars.h"
 #include "util-classification-config.h"
 #include "util-threshold-config.h"
@@ -83,16 +83,16 @@
 #include "util-affinity.h"
 
 #include "reputation.h"
-#include "util-atomic.h"
 #include "util-spm.h"
 #include "util-hash.h"
+#include "util-thash.h"
 #include "util-hashlist.h"
 #include "util-pool.h"
 #include "util-byte.h"
+#include "util-file.h"
 #include "util-proto-name.h"
 #include "util-macset.h"
 #include "util-flow-rate.h"
-#include "util-memrchr.h"
 
 #include "util-mpm-ac.h"
 #include "util-mpm-hs.h"
@@ -105,6 +105,7 @@
 
 #include "util-streaming-buffer.h"
 #include "util-lua.h"
+#include "util-lua-common.h"
 #include "tm-modules.h"
 #include "tmqh-packetpool.h"
 #include "decode-chdlc.h"
@@ -128,6 +129,10 @@
 #include "source-windivert.h"
 #endif
 
+#ifdef HAVE_PACKET_EBPF
+#include "util-ebpf.h"
+#endif
+
 #endif /* UNITTESTS */
 
 void TmqhSetup (void);
@@ -136,6 +141,8 @@ void TmqhSetup (void);
 static void RegisterUnittests(void)
 {
     UTHRegisterTests();
+    SCTimeRegisterTests();
+    LogFileRegisterTests();
     StreamTcpRegisterTests();
     SigRegisterTests();
     SCReputationRegisterTests();
@@ -143,6 +150,7 @@ static void RegisterUnittests(void)
     SigTableRegisterTests();
     HashTableRegisterTests();
     HashListTableRegisterTests();
+    THashRegisterTests();
     PoolRegisterTests();
     ByteRegisterTests();
     MpmRegisterTests();
@@ -167,6 +175,7 @@ static void RegisterUnittests(void)
     DecodeTCPRegisterTests();
     DecodeUDPV4RegisterTests();
     DecodeGRERegisterTests();
+    DecodeSCTPRegisterTests();
     DecodeESPRegisterTests();
     DecodeMPLSRegisterTests();
     DecodeNSHRegisterTests();
@@ -192,24 +201,25 @@ static void RegisterUnittests(void)
     SCThresholdConfRegisterTests();
     SCRConfRegisterTests();
     PayloadRegisterTests();
-    DcePayloadRegisterTests();
 #ifdef PROFILING
     SCProfilingRegisterTests();
 #endif
     DeStateRegisterTests();
     MemcmpRegisterTests();
     DetectEngineRegisterTests();
+    UtilPluginRegisterTests();
     SCLogRegisterTests();
     MagicRegisterTests();
     UtilMiscRegisterTests();
     ThreadingAffinityRegisterTests();
+    TmThreadsRegisterTests();
     DetectAddressTests();
     DetectProtoTests();
     DetectPortTests();
     DetectEngineAlertRegisterTests();
     SCAtomicRegisterTests();
-    MemrchrRegisterTests();
     AppLayerUnittestsRegister();
+    SCLuaCommonRegisterTests();
     StreamingBufferRegisterTests();
     MacSetRegisterTests();
     FlowRateRegisterTests();
@@ -220,7 +230,11 @@ static void RegisterUnittests(void)
 #ifdef WINDIVERT
     SourceWinDivertRegisterTests();
 #endif
+#ifdef HAVE_PACKET_EBPF
+    EBPFRegisterTests();
+#endif
     SCProtoNameRegisterTests();
+    FileRegisterTests();
     UtilCIDRTests();
     OutputJsonStatsRegisterTests();
     CoredumpConfigRegisterTests();
@@ -248,7 +262,7 @@ void RunUnittests(int list_unittests, const char *regex_arg)
     MpmTableSetup();
     SpmTableSetup();
 
-    StorageInit();
+    SCStorageInit();
     AppLayerSetup();
 
     /* hardcoded initialization code */
@@ -269,7 +283,7 @@ void RunUnittests(int list_unittests, const char *regex_arg)
 
     HostBitInitCtx();
 
-    StorageFinalize();
+    SCStorageFinalize();
 
     AppLayerHtpEnableRequestBodyCallback();
     AppLayerHtpNeedFileInspection();

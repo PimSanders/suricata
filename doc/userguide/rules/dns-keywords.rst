@@ -51,6 +51,8 @@ This keyword matches on the **rcode** field found in the DNS header flags.
 dns.rcode uses an :ref:`unsigned 8-bit integer <rules-integer-keywords>`.
 It can also be specified by text from the enumeration.
 
+See ``suricata --list-keywords=json | jq '."dns.rcode".enum_values'``
+
 Currently, Suricata only supports rcode values in the range [0-15], while
 the current DNS version supports rcode values from [0-23] as specified in
 `RFC 6895 <https://www.iana.org/assignments/dns-parameters/dns-parameters.xhtml#dns-parameters-6>`_.
@@ -86,6 +88,8 @@ dns.rrtype uses an :ref:`unsigned 16-bit integer <rules-integer-keywords>`.
 
 dns.rrtype is also a :ref:`multi-integer <multi-integers>`.
 
+See ``suricata --list-keywords=json | jq '."dns.rrtype".enum_values'``
+
 It can also be specified by text from the enumeration.
 
 Syntax
@@ -110,7 +114,9 @@ dns.query
 ---------
 
 ``dns.query`` is a sticky buffer that is used to inspect DNS query
-names in DNS request messages. Example::
+names in DNS request messages. 
+
+.. container:: example-rule
 
   alert dns any any -> any any (msg:"Test dns.query option"; dns.query; content:"google"; nocase; sid:1;)
 
@@ -223,7 +229,9 @@ dns.response.rrname
 ``dns.response.rrname`` is a sticky buffer that is used to look at all name
 and rdata fields of DNS response (answer) resource records that are
 represented as a resource name (hostname). It supports inspecting all
-DNS response sections. Example::
+DNS response sections.
+
+.. container:: example-rule
 
   alert dns any any -> any any (msg:"Test dns.response.rrname option"; \
       dns.response.rrname; content:"google"; nocase; sid:1;)

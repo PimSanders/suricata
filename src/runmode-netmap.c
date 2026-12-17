@@ -38,7 +38,6 @@
 #include "util-runmodes.h"
 #include "util-ioctl.h"
 #include "util-byte.h"
-#include "util-time.h"
 
 #ifdef HAVE_NETMAP
 #define NETMAP_WITH_LIBS
@@ -119,7 +118,7 @@ static int NetmapRunModeEnableIPS(void)
     int r = NetmapRunModeIsIPS();
     if (r == 1) {
         SCLogInfo("Netmap: Setting IPS mode");
-        EngineModeSetIPS();
+        EngineModeSetIPS(ENGINE_HOST_IS_BRIDGE);
     }
     return r;
 }

@@ -30,7 +30,6 @@
 #include "detect-parse.h"
 
 #include "detect-ipopts.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 
 static int DetectIpOptsMatch (DetectEngineThreadCtx *, Packet *,
@@ -67,12 +66,44 @@ struct DetectIpOpts_ {
     uint16_t code;   /**< ip option flag value */
 } ipopts[] = {
     {
+            "ts",
+            IPV4_OPT_FLAG_TS,
+    },
+    {
             "rr",
             IPV4_OPT_FLAG_RR,
     },
     {
+            "qs",
+            IPV4_OPT_FLAG_QS,
+    },
+    {
+            "sec",
+            IPV4_OPT_FLAG_SEC,
+    },
+    {
             "lsrr",
             IPV4_OPT_FLAG_LSRR,
+    },
+    {
+            "esec",
+            IPV4_OPT_FLAG_ESEC,
+    },
+    {
+            "cipso",
+            IPV4_OPT_FLAG_CIPSO,
+    },
+    {
+            "satid",
+            IPV4_OPT_FLAG_SID,
+    },
+    {
+            "ssrr",
+            IPV4_OPT_FLAG_SSRR,
+    },
+    {
+            "rtralt",
+            IPV4_OPT_FLAG_RTRALT,
     },
     {
             "eol",
@@ -81,26 +112,6 @@ struct DetectIpOpts_ {
     {
             "nop",
             IPV4_OPT_FLAG_NOP,
-    },
-    {
-            "ts",
-            IPV4_OPT_FLAG_TS,
-    },
-    {
-            "sec",
-            IPV4_OPT_FLAG_SEC,
-    },
-    {
-            "esec",
-            IPV4_OPT_FLAG_ESEC,
-    },
-    {
-            "ssrr",
-            IPV4_OPT_FLAG_SSRR,
-    },
-    {
-            "satid",
-            IPV4_OPT_FLAG_SID,
     },
     {
             "any",
@@ -117,24 +128,30 @@ struct DetectIpOpts_ {
 const char *IpOptsFlagToString(uint16_t flag)
 {
     switch (flag) {
+        case IPV4_OPT_FLAG_TS:
+            return "ts";
         case IPV4_OPT_FLAG_RR:
             return "rr";
+        case IPV4_OPT_FLAG_QS:
+            return "qs";
+        case IPV4_OPT_FLAG_SEC:
+            return "sec";
         case IPV4_OPT_FLAG_LSRR:
             return "lsrr";
+        case IPV4_OPT_FLAG_ESEC:
+            return "esec";
+        case IPV4_OPT_FLAG_CIPSO:
+            return "cipso";
+        case IPV4_OPT_FLAG_SID:
+            return "satid";
+        case IPV4_OPT_FLAG_SSRR:
+            return "ssrr";
+        case IPV4_OPT_FLAG_RTRALT:
+            return "rtralt";
         case IPV4_OPT_FLAG_EOL:
             return "eol";
         case IPV4_OPT_FLAG_NOP:
             return "nop";
-        case IPV4_OPT_FLAG_TS:
-            return "ts";
-        case IPV4_OPT_FLAG_SEC:
-            return "sec";
-        case IPV4_OPT_FLAG_ESEC:
-            return "esec";
-        case IPV4_OPT_FLAG_SSRR:
-            return "ssrr";
-        case IPV4_OPT_FLAG_SID:
-            return "satid";
         case 0xffff:
             return "any";
         default:
@@ -164,6 +181,11 @@ static int DetectIpOptsMatch (DetectEngineThreadCtx *det_ctx, Packet *p,
 
     if (!de || !PacketIsIPv4(p))
         return 0;
+
+    if (de->ipopt == 0xffff) {
+        /* Include options that do not have a dedicated flag. */
+        return p->l3.vars.ip4.opt_cnt > 0;
+    }
 
     return (p->l3.vars.ip4.opts_set & de->ipopt) == de->ipopt;
 }
@@ -364,6 +386,62 @@ static int IpOptsTestParse05(void)
     PASS;
 }
 
+/** \test Match any IPv4 option, including types without a dedicated flag. */
+static int IpOptsTestAny(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    IPV4Hdr ip4h = { 0 };
+    UTHSetIPV4Hdr(p, &ip4h);
+
+    DetectIpOptsData *de = DetectIpOptsParse("any");
+    FAIL_IF_NULL(de);
+
+    /* No options. */
+    FAIL_IF(DetectIpOptsMatch(NULL, p, NULL, (SigMatchCtx *)de));
+
+    p->l3.vars.ip4.opt_cnt = 1;
+    p->l3.vars.ip4.opts_set = IPV4_OPT_FLAG_RR;
+    FAIL_IF_NOT(DetectIpOptsMatch(NULL, p, NULL, (SigMatchCtx *)de));
+
+    p->l3.vars.ip4.opts_set = IPV4_OPT_FLAG_NOP;
+    FAIL_IF_NOT(DetectIpOptsMatch(NULL, p, NULL, (SigMatchCtx *)de));
+
+    p->l3.vars.ip4.opts_set = IPV4_OPT_FLAG_EOL;
+    FAIL_IF_NOT(DetectIpOptsMatch(NULL, p, NULL, (SigMatchCtx *)de));
+
+    p->l3.vars.ip4.opt_cnt = 2;
+    p->l3.vars.ip4.opts_set = IPV4_OPT_FLAG_RR | IPV4_OPT_FLAG_TS;
+    FAIL_IF_NOT(DetectIpOptsMatch(NULL, p, NULL, (SigMatchCtx *)de));
+
+    /* An unrecognized option increments opt_cnt without setting a flag. */
+    p->l3.vars.ip4.opt_cnt = 1;
+    p->l3.vars.ip4.opts_set = 0;
+    FAIL_IF_NOT(DetectIpOptsMatch(NULL, p, NULL, (SigMatchCtx *)de));
+
+    DetectIpOptsFree(NULL, de);
+    PacketFree(p);
+    PASS;
+}
+
+/** \test IPv6 packets do not match ipopts:any. */
+static int IpOptsTestAnyIPv6(void)
+{
+    Packet *p = PacketGetFromAlloc();
+    FAIL_IF_NULL(p);
+    IPV6Hdr ip6h = { 0 };
+    UTHSetIPV6Hdr(p, &ip6h);
+    p->l3.vars.ip4.opt_cnt = 1;
+
+    DetectIpOptsData *de = DetectIpOptsParse("any");
+    FAIL_IF_NULL(de);
+    FAIL_IF(DetectIpOptsMatch(NULL, p, NULL, (SigMatchCtx *)de));
+
+    DetectIpOptsFree(NULL, de);
+    PacketFree(p);
+    PASS;
+}
+
 /**
  * \brief this function registers unit tests for IpOpts
  */
@@ -374,5 +452,7 @@ void IpOptsRegisterTests(void)
     UtRegisterTest("IpOptsTestParse03", IpOptsTestParse03);
     UtRegisterTest("IpOptsTestParse04", IpOptsTestParse04);
     UtRegisterTest("IpOptsTestParse05", IpOptsTestParse05);
+    UtRegisterTest("IpOptsTestAny", IpOptsTestAny);
+    UtRegisterTest("IpOptsTestAnyIPv6", IpOptsTestAnyIPv6);
 }
 #endif /* UNITTESTS */

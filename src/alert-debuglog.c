@@ -22,7 +22,6 @@
  */
 
 #include "suricata-common.h"
-#include "suricata.h"
 
 #include "action-globals.h"
 #include "detect.h"
@@ -30,16 +29,14 @@
 #include "conf.h"
 #include "stream.h"
 #include "app-layer-protos.h"
+#include "decode-tcp.h"
+#include "detect-engine-register.h"
 
-#include "threads.h"
 #include "threadvars.h"
-#include "tm-threads.h"
+#include "tm-modules.h"
 
 #include "util-print.h"
-
-#include "pkt-var.h"
-
-#include "util-unittest.h"
+#include "util-var.h"
 
 #include "util-debug.h"
 #include "util-validate.h"
@@ -47,13 +44,10 @@
 
 #include "output.h"
 #include "alert-debuglog.h"
-#include "util-privs.h"
 #include "flow-var.h"
 #include "flow-bit.h"
 #include "util-var-name.h"
-#include "util-optimize.h"
 #include "util-logopenfile.h"
-#include "util-time.h"
 
 #include "stream-tcp-reassemble.h"
 
@@ -180,8 +174,10 @@ static TmEcode AlertDebugLogger(ThreadVars *tv, const Packet *p, void *thread_da
         PrintInet(AF_INET, (const void *)GET_IPV4_DST_ADDR_PTR(p), dstip, sizeof(dstip));
     } else {
         DEBUG_VALIDATE_BUG_ON(!(PacketIsIPv6(p)));
-        PrintInet(AF_INET6, (const void *)GET_IPV6_SRC_ADDR(p), srcip, sizeof(srcip));
-        PrintInet(AF_INET6, (const void *)GET_IPV6_DST_ADDR(p), dstip, sizeof(dstip));
+        PrintInetIPv6((const void *)GET_IPV6_SRC_ADDR(p), srcip, sizeof(srcip),
+                aft->file_ctx->compress_ipv6);
+        PrintInetIPv6((const void *)GET_IPV6_DST_ADDR(p), dstip, sizeof(dstip),
+                aft->file_ctx->compress_ipv6);
     }
 
     MemBufferWriteString(aft->buffer, "SRC IP:            %s\n"
@@ -484,7 +480,6 @@ void AlertDebugLogRegister(void)
 {
     OutputPacketLoggerFunctions output_logger_functions = {
         .LogFunc = AlertDebugLogLogger,
-        .FlushFunc = NULL,
         .ConditionFunc = AlertDebugLogCondition,
         .ThreadInitFunc = AlertDebugLogThreadInit,
         .ThreadDeinitFunc = AlertDebugLogThreadDeinit,

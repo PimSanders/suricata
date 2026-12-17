@@ -49,11 +49,12 @@ enum {
     IPV4_PROTO_UNKNOWN,    /**< IPv4 packet with unknown protocol*/
 
     /* ICMP EVENTS */
-    ICMPV4_PKT_TOO_SMALL,    /**< icmpv4 packet smaller than minimum size */
-    ICMPV4_UNKNOWN_TYPE,     /**< icmpv4 unknown type */
-    ICMPV4_UNKNOWN_CODE,     /**< icmpv4 unknown code */
-    ICMPV4_IPV4_TRUNC_PKT,   /**< truncated icmpv4 packet */
-    ICMPV4_IPV4_UNKNOWN_VER, /**< unknown version in icmpv4 packet*/
+    ICMPV4_PKT_TOO_SMALL,          /**< icmpv4 packet smaller than minimum size */
+    ICMPV4_UNKNOWN_TYPE,           /**< icmpv4 unknown type */
+    ICMPV4_UNKNOWN_CODE,           /**< icmpv4 unknown code */
+    ICMPV4_IPV4_TRUNC_PKT,         /**< truncated icmpv4 packet */
+    ICMPV4_IPV4_UNKNOWN_VER,       /**< unknown version in icmpv4 packet*/
+    ICMPV4_IPV4_EMB_ADDR_MISMATCH, /**< icmpv4 error not sent to its embedded source */
 
     /* ICMPv6 EVENTS */
     ICMPV6_UNKNOWN_TYPE,                /**< icmpv6 unknown type */
@@ -100,8 +101,9 @@ enum {
     TCP_INVALID_OPTLEN, /**< invalid len in tcp options */
 
     /* TCP OPTIONS */
-    TCP_OPT_INVALID_LEN, /**< tcp option with invalid len */
-    TCP_OPT_DUPLICATE,   /**< duplicated tcp option */
+    TCP_OPT_INVALID_LEN,     /**< tcp option with invalid len */
+    TCP_OPT_DUPLICATE,       /**< duplicated tcp option */
+    TCP_OPT_WSCALE_OVER_MAX, /**< wscale option greater than maximum */
 
     /* UDP EVENTS */
     UDP_PKT_TOO_SMALL,  /**< udp packet smaller than minimum size */
@@ -172,7 +174,14 @@ enum {
     LTNULL_UNSUPPORTED_TYPE, /**< pkt has a type that the decoder doesn't support */
 
     /* SCTP EVENTS */
-    SCTP_PKT_TOO_SMALL, /**< sctp packet smaller than minimum size */
+    SCTP_PKT_TOO_SMALL,           /**< sctp packet smaller than minimum size */
+    SCTP_CHUNK_TOO_SMALL,         /**< remaining data too small for chunk header */
+    SCTP_CHUNK_LEN_INVALID,       /**< chunk length < 4 or exceeds remaining packet */
+    SCTP_INIT_CHUNK_BUNDLED,      /**< RFC 4960 sec 6.10: INIT/INIT_ACK bundled with other chunks */
+    SCTP_INIT_WITH_NON_ZERO_VTAG, /**< INIT with vtag != 0 */
+    SCTP_DATA_WITH_ZERO_VTAG,     /**< DATA chunk with vtag == 0 */
+    SCTP_TOO_MANY_CHUNKS,         /**< more chunks than SCTP_MAX_TRACKED_CHUNKS */
+    SCTP_TOO_MANY_DATA_CHUNKS,    /**< more DATA chunks than SCTP_MAX_DATA_CHUNKS */
 
     /* ESP EVENTS */
     ESP_PKT_TOO_SMALL, /**< esp packet smaller than minimum size */
@@ -213,7 +222,8 @@ enum {
     /* ERSPAN events */
     ERSPAN_HEADER_TOO_SMALL,
     ERSPAN_UNSUPPORTED_VERSION,
-    ERSPAN_TOO_MANY_VLAN_LAYERS,
+    ERSPAN_TOO_MANY_VLAN_LAYERS, /**< no longer set, kept so that older rule files still load */
+    ERSPAN_UNSUPPORTED_ENCAPSULATION,
 
     /* Cisco Fabric Path/DCE events. */
     DCE_PKT_TOO_SMALL,
@@ -228,6 +238,11 @@ enum {
     NSH_RESERVED_TYPE,
     NSH_UNSUPPORTED_TYPE,
     NSH_UNKNOWN_PAYLOAD,
+
+    /* IGMP events */
+    IGMP_PKT_TOO_SMALL,    /**< packet too small to fit the basic IGMP header */
+    IGMP_V3_PKT_TOO_SMALL, /**< packet too small to fit the IGMPv3 header */
+    IGMP_MALFORMED,
 
     /* generic events */
     GENERIC_TOO_MANY_LAYERS,
@@ -307,8 +322,10 @@ enum {
     STREAM_REASSEMBLY_DEPTH_REACHED,
     STREAM_REASSEMBLY_INSERT_MEMCAP,
     STREAM_REASSEMBLY_INSERT_LIMIT,
+    STREAM_REASSEMBLY_REGION_LIMIT,
     STREAM_REASSEMBLY_INSERT_INVALID,
     STREAM_REASSEMBLY_URGENT_OOB_LIMIT_REACHED,
+    STREAM_REASSEMBLY_URGENT_OOB_NOT_KEPT,
 
     /* ARP EVENTS */
     ARP_PKT_TOO_SMALL,         /**< arp packet smaller than minimum size */

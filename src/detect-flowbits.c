@@ -49,9 +49,12 @@
 
 #include "util-enum.h"
 #include "util-var-name.h"
-#include "util-unittest.h"
 #include "util-debug.h"
 #include "util-conf.h"
+#ifdef UNITTESTS
+#include "util-unittest-helper.h"
+#include "detect-engine-alert.h"
+#endif
 
 #define PARSE_REGEX         "^([a-z]+)(?:,\\s*(.*))?"
 static DetectParseRegex parse_regex;
@@ -97,7 +100,6 @@ static bool DetectFlowbitIsPostmatch(uint8_t cmd)
     DEBUG_VALIDATE_BUG_ON(cmd >= DETECT_FLOWBITS_CMD_MAX);
 
     switch (cmd) {
-        case DETECT_FLOWBITS_CMD_TOGGLE:
         case DETECT_FLOWBITS_CMD_SET:
         case DETECT_FLOWBITS_CMD_UNSET:
             return true;
@@ -107,7 +109,6 @@ static bool DetectFlowbitIsPostmatch(uint8_t cmd)
 
 SCEnumCharMap flowbit_cmds[] = {
     { "set", DETECT_FLOWBITS_CMD_SET },
-    { "toggle", DETECT_FLOWBITS_CMD_TOGGLE },
     { "unset", DETECT_FLOWBITS_CMD_UNSET },
     { "isnotset", DETECT_FLOWBITS_CMD_ISNOTSET },
     { "isset", DETECT_FLOWBITS_CMD_ISSET },
@@ -117,14 +118,11 @@ static inline int DetectFlowbitValidateDo(
         Signature *s, uint8_t cmd, uint8_t cmd2, uint32_t idx, bool err)
 {
     bool postmatch = DetectFlowbitIsPostmatch(cmd);
-    SigMatch *list = postmatch ? s->init_data->smlists[DETECT_SM_LIST_POSTMATCH]
-                               : s->init_data->smlists[DETECT_SM_LIST_MATCH];
+    int list = postmatch ? DETECT_SM_LIST_POSTMATCH : DETECT_SM_LIST_MATCH;
 
-    for (SigMatch *sm = list; sm != NULL; sm = sm->next) {
-        if (sm->type != DETECT_FLOWBITS)
-            continue;
-
-        DetectFlowbitsData *fd = (DetectFlowbitsData *)sm->ctx;
+    for (const SigMatch *sm = SCDetectSignatureGetLastSMByType(s, list, DETECT_FLOWBITS);
+            sm != NULL; sm = SCSigMatchGetPrevByType(sm, DETECT_FLOWBITS)) {
+        const DetectFlowbitsData *fd = (const DetectFlowbitsData *)SCSigMatchGetCtx(sm);
         if ((fd->idx == idx) && (fd->cmd == cmd)) {
             if (err) {
                 SCLogError("invalid flowbit command combination in the same signature: isset and "
@@ -156,8 +154,6 @@ static int DetectFlowbitValidate(Signature *s, DetectFlowbitsData *fd)
         { DETECT_FLOWBITS_CMD_UNSET, DETECT_FLOWBITS_CMD_ISNOTSET, false },
         { DETECT_FLOWBITS_CMD_SET, DETECT_FLOWBITS_CMD_ISSET, false },
         /* POSTMATCH, POSTMATCH combinations */
-        { DETECT_FLOWBITS_CMD_SET, DETECT_FLOWBITS_CMD_TOGGLE, false },
-        { DETECT_FLOWBITS_CMD_UNSET, DETECT_FLOWBITS_CMD_TOGGLE, false },
         { DETECT_FLOWBITS_CMD_SET, DETECT_FLOWBITS_CMD_UNSET, false },
         /* MATCH, MATCH combinations */
         { DETECT_FLOWBITS_CMD_ISSET, DETECT_FLOWBITS_CMD_ISNOTSET, true },
@@ -237,14 +233,6 @@ static int FlowbitOrAddData(DetectEngineCtx *de_ctx, DetectFlowbitsData *cd, cha
     return 1;
 }
 
-static int DetectFlowbitMatchToggle (Packet *p, const DetectFlowbitsData *fd)
-{
-    if (p->flow == NULL)
-        return -1;
-
-    return FlowBitToggle(p->flow, fd->idx);
-}
-
 static int DetectFlowbitMatchUnset (Packet *p, const DetectFlowbitsData *fd)
 {
     if (p->flow == NULL)
@@ -321,15 +309,7 @@ int DetectFlowbitMatch (DetectEngineThreadCtx *det_ctx, Packet *p,
             return (r != -1);
         }
         case DETECT_FLOWBITS_CMD_UNSET:
-            return DetectFlowbitMatchUnset(p,fd);
-        case DETECT_FLOWBITS_CMD_TOGGLE: {
-            int r = DetectFlowbitMatchToggle(p, fd);
-            if (r == 1 && fd->post_rule_match_prefilter) {
-                SCLogDebug("flowbit set (by toggle), appending to work queue");
-                PostRuleMatchWorkQueueAppend(det_ctx, s, DETECT_FLOWBITS, fd->idx);
-            }
-            return (r != -1);
-        }
+            return DetectFlowbitMatchUnset(p, fd);
         default:
             SCLogError("unknown cmd %" PRIu32 "", fd->cmd);
             return 0;
@@ -416,8 +396,6 @@ int DetectFlowbitSetup (DetectEngineCtx *de_ctx, Signature *s, const char *rawst
         fb_cmd = DETECT_FLOWBITS_CMD_SET;
     } else if (strcmp(fb_cmd_str,"unset") == 0) {
         fb_cmd = DETECT_FLOWBITS_CMD_UNSET;
-    } else if (strcmp(fb_cmd_str,"toggle") == 0) {
-        fb_cmd = DETECT_FLOWBITS_CMD_TOGGLE;
     } else {
         SCLogError("ERROR: flowbits action \"%s\" is not supported.", fb_cmd_str);
         goto error;
@@ -428,7 +406,6 @@ int DetectFlowbitSetup (DetectEngineCtx *de_ctx, Signature *s, const char *rawst
         case DETECT_FLOWBITS_CMD_ISSET:
         case DETECT_FLOWBITS_CMD_SET:
         case DETECT_FLOWBITS_CMD_UNSET:
-        case DETECT_FLOWBITS_CMD_TOGGLE:
         default:
             if (strlen(fb_name) == 0)
                 goto error;
@@ -473,16 +450,17 @@ int DetectFlowbitSetup (DetectEngineCtx *de_ctx, Signature *s, const char *rawst
                         DETECT_SM_LIST_MATCH) == NULL) {
                 goto error;
             }
+            s->init_data->total_flowbits++;
             break;
 
         case DETECT_FLOWBITS_CMD_SET:
         case DETECT_FLOWBITS_CMD_UNSET:
-        case DETECT_FLOWBITS_CMD_TOGGLE:
             /* modifiers, only run when entire sig has matched */
             if (SCSigMatchAppendSMToList(de_ctx, s, DETECT_FLOWBITS, (SigMatchCtx *)cd,
                         DETECT_SM_LIST_POSTMATCH) == NULL) {
                 goto error;
             }
+            s->init_data->total_flowbits++;
             break;
 
         // suppress coverity warning as scan-build-7 warns w/o this.
@@ -514,36 +492,6 @@ void DetectFlowbitFree (DetectEngineCtx *de_ctx, void *ptr)
     SCFree(fd);
 }
 
-struct FBAnalyzer {
-    struct FBAnalyze *array;
-    uint32_t array_size;
-};
-
-struct FBAnalyze {
-    uint16_t cnts[DETECT_FLOWBITS_CMD_MAX];
-    uint16_t state_cnts[DETECT_FLOWBITS_CMD_MAX];
-
-    uint32_t *set_sids;
-    uint32_t set_sids_idx;
-    uint32_t set_sids_size;
-
-    uint32_t *isset_sids;
-    uint32_t isset_sids_idx;
-    uint32_t isset_sids_size;
-
-    uint32_t *isnotset_sids;
-    uint32_t isnotset_sids_idx;
-    uint32_t isnotset_sids_size;
-
-    uint32_t *unset_sids;
-    uint32_t unset_sids_idx;
-    uint32_t unset_sids_size;
-
-    uint32_t *toggle_sids;
-    uint32_t toggle_sids_idx;
-    uint32_t toggle_sids_size;
-};
-
 extern bool rule_engine_analysis_set;
 static void DetectFlowbitsAnalyzeDump(const DetectEngineCtx *de_ctx,
         struct FBAnalyze *array, uint32_t elements);
@@ -552,17 +500,16 @@ static void FBAnalyzerArrayFree(struct FBAnalyze *array, const uint32_t array_si
 {
     if (array) {
         for (uint32_t i = 0; i < array_size; i++) {
-            SCFree(array[i].set_sids);
-            SCFree(array[i].unset_sids);
-            SCFree(array[i].isset_sids);
-            SCFree(array[i].isnotset_sids);
-            SCFree(array[i].toggle_sids);
+            SCFree(array[i].set_iids);
+            SCFree(array[i].unset_iids);
+            SCFree(array[i].isset_iids);
+            SCFree(array[i].isnotset_iids);
         }
         SCFree(array);
     }
 }
 
-static void FBAnalyzerFree(struct FBAnalyzer *fba)
+void FBAnalyzerFree(struct FBAnalyzer *fba)
 {
     if (fba && fba->array) {
         FBAnalyzerArrayFree(fba->array, fba->array_size);
@@ -571,23 +518,23 @@ static void FBAnalyzerFree(struct FBAnalyzer *fba)
     }
 }
 
-#define MAX_SIDS 8
-static bool CheckExpand(const uint32_t sids_idx, uint32_t **sids, uint32_t *sids_size)
+#define MAX_IIDS 8
+static bool CheckExpand(const uint32_t iids_idx, SigIdentifier **iids, uint32_t *iids_size)
 {
-    if (sids_idx >= *sids_size) {
-        const uint32_t old_size = *sids_size;
-        const uint32_t new_size = MAX(2 * old_size, MAX_SIDS);
+    if (iids_idx >= *iids_size) {
+        const uint32_t old_size = *iids_size;
+        const uint32_t new_size = MAX(2 * old_size, MAX_IIDS);
 
-        void *ptr = SCRealloc(*sids, new_size * sizeof(uint32_t));
+        void *ptr = SCRealloc(*iids, new_size * sizeof(SigIdentifier));
         if (ptr == NULL)
             return false;
-        *sids_size = new_size;
-        *sids = ptr;
+        *iids_size = new_size;
+        *iids = ptr;
     }
     return true;
 }
 
-static int DetectFlowbitsAnalyzeSignature(const Signature *s, struct FBAnalyzer *fba)
+int DetectFlowbitsAnalyzeSignature(const Signature *s, struct FBAnalyzer *fba)
 {
     struct FBAnalyze *array = fba->array;
     if (array == NULL)
@@ -609,16 +556,18 @@ static int DetectFlowbitsAnalyzeSignature(const Signature *s, struct FBAnalyzer 
             fa->state_cnts[fb->cmd] += has_state;
 
             if (fb->cmd == DETECT_FLOWBITS_CMD_ISSET) {
-                if (!CheckExpand(fa->isset_sids_idx, &fa->isset_sids, &fa->isset_sids_size))
+                if (!CheckExpand(fa->isset_iids_idx, &fa->isset_iids, &fa->isset_iids_size))
                     return -1;
-                fa->isset_sids[fa->isset_sids_idx] = s->iid;
-                fa->isset_sids_idx++;
+                fa->isset_iids[fa->isset_iids_idx].iid = s->iid;
+                fa->isset_iids[fa->isset_iids_idx].sid = s->id;
+                fa->isset_iids_idx++;
             } else if (fb->cmd == DETECT_FLOWBITS_CMD_ISNOTSET) {
                 if (!CheckExpand(
-                            fa->isnotset_sids_idx, &fa->isnotset_sids, &fa->isnotset_sids_size))
+                            fa->isnotset_iids_idx, &fa->isnotset_iids, &fa->isnotset_iids_size))
                     return -1;
-                fa->isnotset_sids[fa->isnotset_sids_idx] = s->iid;
-                fa->isnotset_sids_idx++;
+                fa->isnotset_iids[fa->isnotset_iids_idx].iid = s->iid;
+                fa->isnotset_iids[fa->isnotset_iids_idx].sid = s->id;
+                fa->isnotset_iids_idx++;
             }
         }
         if (fb->or_list_size == 0) {
@@ -627,16 +576,18 @@ static int DetectFlowbitsAnalyzeSignature(const Signature *s, struct FBAnalyzer 
             fa->state_cnts[fb->cmd] += has_state;
 
             if (fb->cmd == DETECT_FLOWBITS_CMD_ISSET) {
-                if (!CheckExpand(fa->isset_sids_idx, &fa->isset_sids, &fa->isset_sids_size))
+                if (!CheckExpand(fa->isset_iids_idx, &fa->isset_iids, &fa->isset_iids_size))
                     return -1;
-                fa->isset_sids[fa->isset_sids_idx] = s->iid;
-                fa->isset_sids_idx++;
+                fa->isset_iids[fa->isset_iids_idx].iid = s->iid;
+                fa->isset_iids[fa->isset_iids_idx].sid = s->id;
+                fa->isset_iids_idx++;
             } else if (fb->cmd == DETECT_FLOWBITS_CMD_ISNOTSET) {
                 if (!CheckExpand(
-                            fa->isnotset_sids_idx, &fa->isnotset_sids, &fa->isnotset_sids_size))
+                            fa->isnotset_iids_idx, &fa->isnotset_iids, &fa->isnotset_iids_size))
                     return -1;
-                fa->isnotset_sids[fa->isnotset_sids_idx] = s->iid;
-                fa->isnotset_sids_idx++;
+                fa->isnotset_iids[fa->isnotset_iids_idx].iid = s->iid;
+                fa->isnotset_iids[fa->isnotset_iids_idx].sid = s->id;
+                fa->isnotset_iids_idx++;
             }
         }
     }
@@ -651,20 +602,17 @@ static int DetectFlowbitsAnalyzeSignature(const Signature *s, struct FBAnalyzer 
         fa->state_cnts[fb->cmd] += has_state;
 
         if (fb->cmd == DETECT_FLOWBITS_CMD_SET) {
-            if (!CheckExpand(fa->set_sids_idx, &fa->set_sids, &fa->set_sids_size))
+            if (!CheckExpand(fa->set_iids_idx, &fa->set_iids, &fa->set_iids_size))
                 return -1;
-            fa->set_sids[fa->set_sids_idx] = s->iid;
-            fa->set_sids_idx++;
+            fa->set_iids[fa->set_iids_idx].iid = s->iid;
+            fa->set_iids[fa->set_iids_idx].sid = s->id;
+            fa->set_iids_idx++;
         } else if (fb->cmd == DETECT_FLOWBITS_CMD_UNSET) {
-            if (!CheckExpand(fa->unset_sids_idx, &fa->unset_sids, &fa->unset_sids_size))
+            if (!CheckExpand(fa->unset_iids_idx, &fa->unset_iids, &fa->unset_iids_size))
                 return -1;
-            fa->unset_sids[fa->unset_sids_idx] = s->iid;
-            fa->unset_sids_idx++;
-        } else if (fb->cmd == DETECT_FLOWBITS_CMD_TOGGLE) {
-            if (!CheckExpand(fa->toggle_sids_idx, &fa->toggle_sids, &fa->toggle_sids_size))
-                return -1;
-            fa->toggle_sids[fa->toggle_sids_idx] = s->iid;
-            fa->toggle_sids_idx++;
+            fa->unset_iids[fa->unset_iids_idx].iid = s->iid;
+            fa->unset_iids[fa->unset_iids_idx].sid = s->id;
+            fa->unset_iids_idx++;
         }
     }
     return 0;
@@ -709,13 +657,12 @@ int DetectFlowbitsAnalyze(DetectEngineCtx *de_ctx)
         bool to_state = false;
 
         if (array[i].cnts[DETECT_FLOWBITS_CMD_ISSET] &&
-            array[i].cnts[DETECT_FLOWBITS_CMD_TOGGLE] == 0 &&
-            array[i].cnts[DETECT_FLOWBITS_CMD_SET] == 0) {
+                array[i].cnts[DETECT_FLOWBITS_CMD_SET] == 0) {
 
-            const Signature *s = de_ctx->sig_array[array[i].isset_sids[0]];
+            const Signature *s = de_ctx->sig_array[array[i].isset_iids[0].iid];
             SCLogWarning("flowbit '%s' is checked but not "
                          "set. Checked in %u and %u other sigs",
-                    varname, s->id, array[i].isset_sids_idx - 1);
+                    varname, s->id, array[i].isset_iids_idx - 1);
         }
         if (array[i].state_cnts[DETECT_FLOWBITS_CMD_ISSET] &&
             array[i].state_cnts[DETECT_FLOWBITS_CMD_SET] == 0)
@@ -733,32 +680,35 @@ int DetectFlowbitsAnalyze(DetectEngineCtx *de_ctx)
             to_state = true;
         }
 
-        SCLogDebug("ALL flowbit %s/%u: sets %u toggles %u unsets %u isnotsets %u issets %u", varname, i,
-                array[i].cnts[DETECT_FLOWBITS_CMD_SET], array[i].cnts[DETECT_FLOWBITS_CMD_TOGGLE],
-                array[i].cnts[DETECT_FLOWBITS_CMD_UNSET], array[i].cnts[DETECT_FLOWBITS_CMD_ISNOTSET],
+        SCLogDebug("ALL flowbit %s/%u: sets %u unsets %u isnotsets %u issets %u", varname, i,
+                array[i].cnts[DETECT_FLOWBITS_CMD_SET], array[i].cnts[DETECT_FLOWBITS_CMD_UNSET],
+                array[i].cnts[DETECT_FLOWBITS_CMD_ISNOTSET],
                 array[i].cnts[DETECT_FLOWBITS_CMD_ISSET]);
-        SCLogDebug("STATE flowbit %s/%u: sets %u toggles %u unsets %u isnotsets %u issets %u", varname, i,
-                array[i].state_cnts[DETECT_FLOWBITS_CMD_SET], array[i].state_cnts[DETECT_FLOWBITS_CMD_TOGGLE],
-                array[i].state_cnts[DETECT_FLOWBITS_CMD_UNSET], array[i].state_cnts[DETECT_FLOWBITS_CMD_ISNOTSET],
+        SCLogDebug("STATE flowbit %s/%u: sets %u unsets %u isnotsets %u issets %u", varname, i,
+                array[i].state_cnts[DETECT_FLOWBITS_CMD_SET],
+                array[i].state_cnts[DETECT_FLOWBITS_CMD_UNSET],
+                array[i].state_cnts[DETECT_FLOWBITS_CMD_ISNOTSET],
                 array[i].state_cnts[DETECT_FLOWBITS_CMD_ISSET]);
-        for (uint32_t x = 0; x < array[i].set_sids_idx; x++) {
-            SCLogDebug("SET flowbit %s/%u: SID %u", varname, i,
-                    de_ctx->sig_array[array[i].set_sids[x]]->id);
+        for (uint32_t x = 0; x < array[i].set_iids_idx; x++) {
+            SCLogDebug("SET flowbit %s/%u: sid %u", varname, i,
+                    de_ctx->sig_array[array[i].set_iids[x].iid]->id);
         }
         if (to_state) {
-            for (uint32_t x = 0; x < array[i].isset_sids_idx; x++) {
-                Signature *s = de_ctx->sig_array[array[i].isset_sids[x]];
-                SCLogDebug("GET flowbit %s/%u: SID %u", varname, i, s->id);
+            for (uint32_t x = 0; x < array[i].isset_iids_idx; x++) {
+                Signature *s = de_ctx->sig_array[array[i].isset_iids[x].iid];
+                SCLogDebug("GET flowbit %s/%u: sid %u", varname, i, s->id);
 
                 s->init_data->init_flags |= SIG_FLAG_INIT_STATE_MATCH;
                 s->init_data->is_rule_state_dependant = true;
 
-                uint32_t sids_array_size = array[i].set_sids_idx;
+                const uint32_t iids_array_size = array[i].set_iids_idx;
+                if (iids_array_size == 0)
+                    continue;
 
                 // save information about flowbits that affect this rule's state
                 if (s->init_data->rule_state_dependant_sids_array == NULL) {
                     s->init_data->rule_state_dependant_sids_array =
-                            SCCalloc(sids_array_size, sizeof(uint32_t));
+                            SCCalloc(iids_array_size, sizeof(uint32_t));
                     if (s->init_data->rule_state_dependant_sids_array == NULL) {
                         SCLogError("Failed to allocate memory for rule_state_dependant_ids");
                         goto error;
@@ -770,14 +720,14 @@ int DetectFlowbitsAnalyze(DetectEngineCtx *de_ctx)
                         SCLogError("Failed to allocate memory for rule_state_variable_idx");
                         goto error;
                     }
-                    s->init_data->rule_state_dependant_sids_size = sids_array_size;
+                    s->init_data->rule_state_dependant_sids_size = iids_array_size;
                     SCLogDebug("alloc'ed array for rule dependency and fbs idx array, sid %u, "
                                "sizes are %u and %u",
                             s->id, s->init_data->rule_state_dependant_sids_size,
                             s->init_data->rule_state_flowbits_ids_size);
                 } else {
                     uint32_t new_array_size =
-                            s->init_data->rule_state_dependant_sids_size + sids_array_size;
+                            s->init_data->rule_state_dependant_sids_size + iids_array_size;
                     void *tmp_ptr = SCRealloc(s->init_data->rule_state_dependant_sids_array,
                             new_array_size * sizeof(uint32_t));
                     if (tmp_ptr == NULL) {
@@ -791,21 +741,21 @@ int DetectFlowbitsAnalyze(DetectEngineCtx *de_ctx)
                     uint32_t new_fb_array_size = s->init_data->rule_state_flowbits_ids_size + 1;
                     void *tmp_fb_ptr = SCRealloc(s->init_data->rule_state_flowbits_ids_array,
                             new_fb_array_size * sizeof(uint32_t));
-                    s->init_data->rule_state_flowbits_ids_array = tmp_fb_ptr;
-                    if (s->init_data->rule_state_flowbits_ids_array == NULL) {
+                    if (tmp_fb_ptr == NULL) {
                         SCLogError("Failed to reallocate memory for rule_state_variable_idx");
                         goto error;
                     }
+                    s->init_data->rule_state_flowbits_ids_array = tmp_fb_ptr;
                     SCLogDebug(
                             "realloc'ed array for flowbits ids, new size is %u", new_fb_array_size);
                     s->init_data->rule_state_dependant_sids_size = new_array_size;
                     s->init_data->rule_state_flowbits_ids_size = new_fb_array_size;
                 }
                 for (uint32_t idx = 0; idx < s->init_data->rule_state_dependant_sids_size; idx++) {
-                    if (idx < array[i].set_sids_idx) {
+                    if (idx < array[i].set_iids_idx) {
                         s->init_data->rule_state_dependant_sids_array
                                 [s->init_data->rule_state_dependant_sids_idx] =
-                                de_ctx->sig_array[array[i].set_sids[idx]]->id;
+                                de_ctx->sig_array[array[i].set_iids[idx].iid]->id;
                         s->init_data->rule_state_dependant_sids_idx++;
                     }
                 }
@@ -815,8 +765,9 @@ int DetectFlowbitsAnalyze(DetectEngineCtx *de_ctx)
                 s->init_data->rule_state_flowbits_ids_size += 1;
                 // flowbit info saving for rule made stateful rule work finished
 
-                SCLogDebug("made SID %u stateful because it depends on "
-                        "stateful rules that set flowbit %s", s->id, varname);
+                SCLogDebug("made sid %u stateful because it depends on "
+                           "stateful rules that set flowbit %s",
+                        s->id, varname);
             }
         }
     }
@@ -886,28 +837,26 @@ static struct FBAnalyzer DetectFlowbitsAnalyzeForGroup(
             to_state = true;
         }
 
-        SCLogDebug("ALL flowbit %s/%u: sets %u toggles %u unsets %u isnotsets %u issets %u",
-                varname, i, array[i].cnts[DETECT_FLOWBITS_CMD_SET],
-                array[i].cnts[DETECT_FLOWBITS_CMD_TOGGLE], array[i].cnts[DETECT_FLOWBITS_CMD_UNSET],
+        SCLogDebug("ALL flowbit %s/%u: sets %u unsets %u isnotsets %u issets %u", varname, i,
+                array[i].cnts[DETECT_FLOWBITS_CMD_SET], array[i].cnts[DETECT_FLOWBITS_CMD_UNSET],
                 array[i].cnts[DETECT_FLOWBITS_CMD_ISNOTSET],
                 array[i].cnts[DETECT_FLOWBITS_CMD_ISSET]);
-        SCLogDebug("STATE flowbit %s/%u: sets %u toggles %u unsets %u isnotsets %u issets %u",
-                varname, i, array[i].state_cnts[DETECT_FLOWBITS_CMD_SET],
-                array[i].state_cnts[DETECT_FLOWBITS_CMD_TOGGLE],
+        SCLogDebug("STATE flowbit %s/%u: sets %u unsets %u isnotsets %u issets %u", varname, i,
+                array[i].state_cnts[DETECT_FLOWBITS_CMD_SET],
                 array[i].state_cnts[DETECT_FLOWBITS_CMD_UNSET],
                 array[i].state_cnts[DETECT_FLOWBITS_CMD_ISNOTSET],
                 array[i].state_cnts[DETECT_FLOWBITS_CMD_ISSET]);
-        for (uint32_t x = 0; x < array[i].set_sids_idx; x++) {
-            SCLogDebug("SET flowbit %s/%u: SID %u", varname, i,
-                    de_ctx->sig_array[array[i].set_sids[x]]->id);
+        for (uint32_t x = 0; x < array[i].set_iids_idx; x++) {
+            SCLogDebug("SET flowbit %s/%u: sid %u", varname, i,
+                    de_ctx->sig_array[array[i].set_iids[x].iid]->id);
         }
-        for (uint32_t x = 0; x < array[i].isset_sids_idx; x++) {
-            Signature *s = de_ctx->sig_array[array[i].isset_sids[x]];
-            SCLogDebug("GET flowbit %s/%u: SID %u", varname, i, s->id);
+        for (uint32_t x = 0; x < array[i].isset_iids_idx; x++) {
+            Signature *s = de_ctx->sig_array[array[i].isset_iids[x].iid];
+            SCLogDebug("GET flowbit %s/%u: sid %u", varname, i, s->id);
 
             if (to_state) {
                 s->init_data->init_flags |= SIG_FLAG_INIT_STATE_MATCH;
-                SCLogDebug("made SID %u stateful because it depends on "
+                SCLogDebug("made sid %u stateful because it depends on "
                            "stateful rules that set flowbit %s",
                         s->id, varname);
             }
@@ -938,15 +887,14 @@ static void DetectFlowbitsAnalyzeDump(const DetectEngineCtx *de_ctx,
         SCJbSetUint(js, "internal_id", x);
         SCJbSetUint(js, "set_cnt", e->cnts[DETECT_FLOWBITS_CMD_SET]);
         SCJbSetUint(js, "unset_cnt", e->cnts[DETECT_FLOWBITS_CMD_UNSET]);
-        SCJbSetUint(js, "toggle_cnt", e->cnts[DETECT_FLOWBITS_CMD_TOGGLE]);
         SCJbSetUint(js, "isset_cnt", e->cnts[DETECT_FLOWBITS_CMD_ISSET]);
         SCJbSetUint(js, "isnotset_cnt", e->cnts[DETECT_FLOWBITS_CMD_ISNOTSET]);
 
         // sets
         if (e->cnts[DETECT_FLOWBITS_CMD_SET]) {
             SCJbOpenArray(js, "sets");
-            for (uint32_t i = 0; i < e->set_sids_idx; i++) {
-                const Signature *s = de_ctx->sig_array[e->set_sids[i]];
+            for (uint32_t i = 0; i < e->set_iids_idx; i++) {
+                const Signature *s = de_ctx->sig_array[e->set_iids[i].iid];
                 SCJbAppendUint(js, s->id);
             }
             SCJbClose(js);
@@ -954,8 +902,8 @@ static void DetectFlowbitsAnalyzeDump(const DetectEngineCtx *de_ctx,
         // gets
         if (e->cnts[DETECT_FLOWBITS_CMD_ISSET]) {
             SCJbOpenArray(js, "isset");
-            for (uint32_t i = 0; i < e->isset_sids_idx; i++) {
-                const Signature *s = de_ctx->sig_array[e->isset_sids[i]];
+            for (uint32_t i = 0; i < e->isset_iids_idx; i++) {
+                const Signature *s = de_ctx->sig_array[e->isset_iids[i].iid];
                 SCJbAppendUint(js, s->id);
             }
             SCJbClose(js);
@@ -963,8 +911,8 @@ static void DetectFlowbitsAnalyzeDump(const DetectEngineCtx *de_ctx,
         // isnotset
         if (e->cnts[DETECT_FLOWBITS_CMD_ISNOTSET]) {
             SCJbOpenArray(js, "isnotset");
-            for (uint32_t i = 0; i < e->isnotset_sids_idx; i++) {
-                const Signature *s = de_ctx->sig_array[e->isnotset_sids[i]];
+            for (uint32_t i = 0; i < e->isnotset_iids_idx; i++) {
+                const Signature *s = de_ctx->sig_array[e->isnotset_iids[i].iid];
                 SCJbAppendUint(js, s->id);
             }
             SCJbClose(js);
@@ -972,17 +920,8 @@ static void DetectFlowbitsAnalyzeDump(const DetectEngineCtx *de_ctx,
         // unset
         if (e->cnts[DETECT_FLOWBITS_CMD_UNSET]) {
             SCJbOpenArray(js, "unset");
-            for (uint32_t i = 0; i < e->unset_sids_idx; i++) {
-                const Signature *s = de_ctx->sig_array[e->unset_sids[i]];
-                SCJbAppendUint(js, s->id);
-            }
-            SCJbClose(js);
-        }
-        // toggle
-        if (e->cnts[DETECT_FLOWBITS_CMD_TOGGLE]) {
-            SCJbOpenArray(js, "toggle");
-            for (uint32_t i = 0; i < e->toggle_sids_idx; i++) {
-                const Signature *s = de_ctx->sig_array[e->toggle_sids[i]];
+            for (uint32_t i = 0; i < e->unset_iids_idx; i++) {
+                const Signature *s = de_ctx->sig_array[e->unset_iids[i].iid];
                 SCJbAppendUint(js, s->id);
             }
             SCJbClose(js);
@@ -1222,15 +1161,15 @@ static uint32_t NextMultiple(const uint32_t v, const uint32_t m)
 
 /** \internal
  *  \brief adds sids for 'isset' prefilter flowbits
- *  \retval int 1 if we added sid(s), 0 if we didn't, -1 on error */
+ *  \retval int 1 if we added iid(s), 0 if we didn't, -1 on error */
 // TODO skip sids that aren't set by this sgh
 // TODO skip sids that doesn't have a isset in the same direction
-static int AddIssetSidsForBit(const DetectEngineCtx *de_ctx, const struct FBAnalyzer *fba,
+static int AddIssetIidsForBit(const DetectEngineCtx *de_ctx, const struct FBAnalyzer *fba,
         const DetectFlowbitsData *fb, PrefilterFlowbit *add)
 {
     int added = 0;
-    for (uint32_t i = 0; i < fba->array[fb->idx].isset_sids_idx; i++) {
-        const uint32_t sig_iid = fba->array[fb->idx].isset_sids[i];
+    for (uint32_t i = 0; i < fba->array[fb->idx].isset_iids_idx; i++) {
+        const uint32_t sig_iid = fba->array[fb->idx].isset_iids[i].iid;
         const Signature *s = de_ctx->sig_array[sig_iid];
         SCLogDebug("flowbit: %u => considering sid %u (iid:%u)", fb->idx, s->id, s->iid);
 
@@ -1288,12 +1227,12 @@ static int AddIssetSidsForBit(const DetectEngineCtx *de_ctx, const struct FBAnal
 
 /* TODO shouldn't add sids for which Signature::num is < our num. Is this possible after sorting? */
 
-/** \brief For set/toggle flowbits, build "set" post-rule-match engine
+/** \brief For set flowbits, build "set" post-rule-match engine
  *
- *  For set/toggle flowbits, a special post-rule-match engine is constructed
+ *  For set flowbits, a special post-rule-match engine is constructed
  *  to update the running match array during rule matching.
  */
-static int AddBitSetToggle(const DetectEngineCtx *de_ctx, struct FBAnalyzer *fba,
+static int AddBitSet(const DetectEngineCtx *de_ctx, struct FBAnalyzer *fba,
         struct PrefilterEngineFlowbits *ctx, const DetectFlowbitsData *fb, const Signature *s)
 {
     PrefilterFlowbit x;
@@ -1306,15 +1245,15 @@ static int AddBitSetToggle(const DetectEngineCtx *de_ctx, struct FBAnalyzer *fba
             return -1;
 
         add->id = fb->idx;
-        add->rule_id_size = NextMultiple(fba->array[fb->idx].isset_sids_idx, BLOCK_SIZE);
+        add->rule_id_size = NextMultiple(fba->array[fb->idx].isset_iids_idx, BLOCK_SIZE);
         add->rule_id = SCCalloc(1, add->rule_id_size * sizeof(uint32_t));
         if (add->rule_id == NULL) {
             SCFree(add);
             return -1;
         }
 
-        if (AddIssetSidsForBit(de_ctx, fba, fb, add) != 1) {
-            SCLogDebug("no sids added");
+        if (AddIssetIidsForBit(de_ctx, fba, fb, add) != 1) {
+            SCLogDebug("no iids added");
             SCFree(add->rule_id);
             SCFree(add);
             return 0;
@@ -1325,11 +1264,11 @@ static int AddBitSetToggle(const DetectEngineCtx *de_ctx, struct FBAnalyzer *fba
     } else {
         SCLogDebug("found! pfb %p id %u", pfb, pfb->id);
 
-        int r = AddIssetSidsForBit(de_ctx, fba, fb, pfb);
+        int r = AddIssetIidsForBit(de_ctx, fba, fb, pfb);
         if (r < 0) {
             return -1;
         } else if (r == 0) {
-            SCLogDebug("no sids added");
+            SCLogDebug("no iids added");
             return 0;
         }
     }
@@ -1377,16 +1316,13 @@ static int PrefilterSetupFlowbits(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
             if (fb->cmd == DETECT_FLOWBITS_CMD_SET) {
                 SCLogDebug(
                         "DETECT_SM_LIST_POSTMATCH: sid %u DETECT_FLOWBITS set %u", s->id, fb->idx);
-            } else if (fb->cmd == DETECT_FLOWBITS_CMD_TOGGLE) {
-                SCLogDebug("DETECT_SM_LIST_POSTMATCH: sid %u DETECT_FLOWBITS toggle %u", s->id,
-                        fb->idx);
             } else {
                 SCLogDebug("unsupported flowbits setting");
                 continue;
             }
 
-            if (fb_analysis.array[fb->idx].isnotset_sids_idx ||
-                    fb_analysis.array[fb->idx].unset_sids_idx) {
+            if (fb_analysis.array[fb->idx].isnotset_iids_idx ||
+                    fb_analysis.array[fb->idx].unset_iids_idx) {
                 SCLogDebug("flowbit %u not supported: unset in use", fb->idx);
                 continue;
             }
@@ -1397,10 +1333,10 @@ static int PrefilterSetupFlowbits(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
                     goto error;
             }
 
-            SCLogDebug("setting up sets/toggles for sid %u", s->id);
-            if (AddBitSetToggle(de_ctx, &fb_analysis, set_ctx, fb, s) == 1) {
-                // flag the set/toggle to trigger the post-rule match logic
-                SCLogDebug("set up sets/toggles for sid %u", s->id);
+            SCLogDebug("setting up sets for sid %u", s->id);
+            if (AddBitSet(de_ctx, &fb_analysis, set_ctx, fb, s) == 1) {
+                // flag the set to trigger the post-rule match logic
+                SCLogDebug("set up sets for sid %u", s->id);
                 fb->post_rule_match_prefilter = true;
             }
 
@@ -1418,9 +1354,9 @@ static int PrefilterSetupFlowbits(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
         }
 
         const DetectFlowbitsData *fb = (DetectFlowbitsData *)s->init_data->prefilter_sm->ctx;
-        if (fb_analysis.array[fb->idx].isnotset_sids_idx ||
-                fb_analysis.array[fb->idx].unset_sids_idx) {
-            SCLogDebug("flowbit %u not supported: toggle or unset in use", fb->idx);
+        if (fb_analysis.array[fb->idx].isnotset_iids_idx ||
+                fb_analysis.array[fb->idx].unset_iids_idx) {
+            SCLogDebug("flowbit %u not supported: unset in use", fb->idx);
             s->init_data->prefilter_sm = NULL;
             s->flags &= ~SIG_FLAG_PREFILTER;
             continue;
@@ -1450,12 +1386,12 @@ static int PrefilterSetupFlowbits(DetectEngineCtx *de_ctx, SigGroupHead *sgh)
             static const char *g_prefilter_flowbits_set = "flowbits:set";
             PrefilterAppendPostRuleEngine(de_ctx, sgh, PrefilterFlowbitPostRuleMatch, set_ctx,
                     PrefilterFlowbitFree, g_prefilter_flowbits_set);
-            SCLogDebug("set/toggle: added prefilter engine");
+            SCLogDebug("set: added prefilter engine");
         } else {
             if (set_ctx) {
                 PrefilterFlowbitFree(set_ctx);
             }
-            SCLogDebug("set/toggle: NO prefilter engine added");
+            SCLogDebug("set: NO prefilter engine added");
         }
     } else if (set_ctx != NULL) {
         PrefilterFlowbitFree(set_ctx);
@@ -1542,7 +1478,7 @@ static int FlowBitsTestSig01(void)
 }
 
 /**
- * \test FlowBitsTestSig02 is a test for a valid isset,set,isnotset,unset,toggle flowbits options
+ * \test FlowBitsTestSig02 is a test for a valid isset,set,isnotset,unset flowbits options
  *
  *  \retval 1 on success
  *  \retval 0 on failure
@@ -1571,9 +1507,6 @@ static int FlowBitsTestSig02(void)
     FAIL_IF_NOT_NULL(s);
 
     s = de_ctx->sig_list = SigInit(de_ctx,"alert ip any any -> any any (msg:\"unset rule need an option\"; flowbits:unset; content:\"GET \"; sid:4;)");
-    FAIL_IF_NOT_NULL(s);
-
-    s = de_ctx->sig_list = SigInit(de_ctx,"alert ip any any -> any any (msg:\"toggle rule need an option\"; flowbits:toggle; content:\"GET \"; sid:5;)");
     FAIL_IF_NOT_NULL(s);
 
     s = de_ctx->sig_list = SigInit(de_ctx,"alert ip any any -> any any (msg:\"!set is not an option\"; flowbits:!set,myerr; content:\"GET \"; sid:6;)");
@@ -1815,79 +1748,72 @@ static int FlowBitsTestSig07(void)
     PASS;
 }
 
-/**
- * \test FlowBitsTestSig08 is a test toggle flowbits option
- *
- *  \retval 1 on success
- *  \retval 0 on failure
- */
-
-static int FlowBitsTestSig08(void)
+/** \test the post-rule-match work queue must be consumed by every packet, also
+ *  when the rule group the work is queued in has no post-rule-match engines. */
+static int FlowBitsTestPostRuleMatchQueue01(void)
 {
-    uint8_t *buf = (uint8_t *)
-                    "GET /one/ HTTP/1.1\r\n"
-                    "Host: one.example.org\r\n"
-                    "\r\n";
-    uint16_t buflen = strlen((char *)buf);
-    Packet *p = PacketGetFromAlloc();
-    if (unlikely(p == NULL))
-        return 0;
-    Signature *s = NULL;
-    ThreadVars th_v;
-    DetectEngineThreadCtx *det_ctx = NULL;
-    DetectEngineCtx *de_ctx = NULL;
-    Flow f;
-    GenericVar flowvar, *gv = NULL;
-    int result = 0;
-    uint32_t idx = 0;
+    uint8_t buf[] = "AAAA";
+    Packet *p1 = UTHBuildPacketSrcDstPorts(buf, sizeof(buf) - 1, IPPROTO_UDP, 41424, 81);
+    FAIL_IF_NULL(p1);
+    Packet *p2 = UTHBuildPacketSrcDstPorts(buf, sizeof(buf) - 1, IPPROTO_UDP, 41425, 80);
+    FAIL_IF_NULL(p2);
 
+    Flow *f1 = UTHBuildFlow(AF_INET, "192.168.1.5", "192.168.1.1", 41424, 81);
+    FAIL_IF_NULL(f1);
+    Flow *f2 = UTHBuildFlow(AF_INET, "192.168.1.5", "192.168.1.1", 41425, 80);
+    FAIL_IF_NULL(f2);
+    /* both packets start a flow, as the 'set' rule is a flow start rule */
+    p1->flow = f1;
+    p1->flags |= PKT_HAS_FLOW;
+    p1->flowflags |= FLOW_PKT_TOSERVER | FLOW_PKT_TOSERVER_FIRST;
+    p1->pkt_hooks |= BIT_U16(SIGNATURE_HOOK_PKT_FLOW_START);
+    p2->flow = f2;
+    p2->flags |= PKT_HAS_FLOW;
+    p2->flowflags |= FLOW_PKT_TOSERVER | FLOW_PKT_TOSERVER_FIRST;
+    p2->pkt_hooks |= BIT_U16(SIGNATURE_HOOK_PKT_FLOW_START);
+
+    ThreadVars th_v;
     memset(&th_v, 0, sizeof(th_v));
     StatsThreadInit(&th_v.stats);
-    memset(&f, 0, sizeof(Flow));
-    memset(&flowvar, 0, sizeof(GenericVar));
+    DetectEngineThreadCtx *det_ctx = NULL;
 
-    FLOW_INITIALIZE(&f);
-    p->flow = &f;
-    p->flow->flowvar = &flowvar;
-
-    p->src.family = AF_INET;
-    p->dst.family = AF_INET;
-    p->payload = buf;
-    p->payload_len = buflen;
-    p->proto = IPPROTO_TCP;
-
-    de_ctx = DetectEngineCtxInit();
+    DetectEngineCtx *de_ctx = DetectEngineCtxInit();
     FAIL_IF_NULL(de_ctx);
-
     de_ctx->flags |= DE_QUIET;
 
-    s = de_ctx->sig_list = SigInit(de_ctx,"alert ip any any -> any any (msg:\"Flowbit set\"; flowbits:set,myflow2; sid:10;)");
-    FAIL_IF_NULL(s);
+    /* the multi port 'set' rule shares the port 80 group with the 'isset' rule
+     * and has a group of its own for the other ports. */
+    de_ctx->sig_list =
+            SigInit(de_ctx, "alert udp any any -> any any (msg:\"set\"; content:\"AAAA\"; "
+                            "flowbits:set,fb.queue; sid:1;)");
+    FAIL_IF_NULL(de_ctx->sig_list);
+    de_ctx->sig_list->next = SigInit(de_ctx, "alert udp any any -> any 80 (msg:\"isset\"; "
+                                             "flowbits:isset,fb.queue; prefilter; sid:2;)");
+    FAIL_IF_NULL(de_ctx->sig_list->next);
 
-    s = s->next  = SigInit(de_ctx,"alert ip any any -> any any (msg:\"Flowbit unset\"; flowbits:toggle,myflow2; sid:11;)");
-    FAIL_IF_NULL(s);
-
-    idx = VarNameStoreRegister("myflow", VAR_TYPE_FLOW_BIT);
-    FAIL_IF_NOT(idx);
     SigGroupBuild(de_ctx);
     DetectEngineThreadCtxInit(&th_v, (void *)de_ctx, (void *)&det_ctx);
 
-    SigMatchSignatures(&th_v, de_ctx, det_ctx, p);
+    /* port 81: no 'isset' rule in this group, so nothing to run but the
+     * queued work may not survive the packet. */
+    SigMatchSignatures(&th_v, de_ctx, det_ctx, p1);
+    FAIL_IF(!PacketAlertCheck(p1, 1));
+    FAIL_IF(PacketAlertCheck(p1, 2));
+    FAIL_IF(det_ctx->post_rule_work_queue.len != 0);
 
-    gv = p->flow->flowvar;
-    FAIL_IF_NULL(gv);
+    /* port 80: the bit is set by sid:1 in this very packet. */
+    SigMatchSignatures(&th_v, de_ctx, det_ctx, p2);
+    FAIL_IF(!PacketAlertCheck(p2, 1));
+    FAIL_IF(!PacketAlertCheck(p2, 2));
+    FAIL_IF(det_ctx->post_rule_work_queue.len != 0);
+    FAIL_IF(p2->alerts.cnt != 2);
 
-    for ( ; gv != NULL; gv = gv->next) {
-        if (gv->type == DETECT_FLOWBITS && gv->idx == idx) {
-                result = 1;
-        }
-    }
-    FAIL_IF(result);
-
-    PacketFree(p);
-    FLOW_DESTROY(&f);
     DetectEngineThreadCtxDeinit(&th_v, (void *)det_ctx);
     DetectEngineCtxFree(de_ctx);
+    UTHFreeFlow(f1);
+    UTHFreeFlow(f2);
+    UTHFreePackets(&p1, 1);
+    UTHFreePackets(&p2, 1);
     StatsThreadCleanup(&th_v.stats);
     PASS;
 }
@@ -1905,6 +1831,6 @@ void FlowBitsRegisterTests(void)
     UtRegisterTest("FlowBitsTestSig05", FlowBitsTestSig05);
     UtRegisterTest("FlowBitsTestSig06", FlowBitsTestSig06);
     UtRegisterTest("FlowBitsTestSig07", FlowBitsTestSig07);
-    UtRegisterTest("FlowBitsTestSig08", FlowBitsTestSig08);
+    UtRegisterTest("FlowBitsTestPostRuleMatchQueue01", FlowBitsTestPostRuleMatchQueue01);
 }
 #endif /* UNITTESTS */

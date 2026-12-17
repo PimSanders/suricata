@@ -34,6 +34,7 @@
 
 #include "app-layer-protos.h"
 #include "suricata-plugin.h"
+
 // do not export struct fields only used for debug validation
 // do this after suricata-plugin.h which needs autoconf.h to define SC_PACKAGE_VERSION
 #undef DEBUG_VALIDATION
@@ -47,6 +48,12 @@
 #include "detect-parse.h"
 
 #include "util-debug.h"
+#include "util-file.h"
+#include "util-mpm.h"
+#include "util-var.h"
+#include "util-spm-bs.h"
+
+#include "decode.h"
 
 #include "app-layer-detect-proto.h"
 #include "app-layer-parser.h"
@@ -56,12 +63,14 @@
 #include "app-layer-htp-range.h"
 #include "app-layer-frames.h"
 
-#include "util-mpm.h"
-#include "util-file.h"
-#include "util-var.h"
-#include "util-spm-bs.h"
-
 #include "flow-bindgen.h"
+#include "flow-callbacks.h"
+#include "flow-storage.h"
+
+#include "packet-bindgen.h"
+
+#include "thread-callbacks.h"
+#include "thread-storage.h"
 
 #include "reputation.h"
 #include "feature.h"

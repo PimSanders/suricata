@@ -19,6 +19,7 @@
 
 //! This module exposes items from the datasets C code to Rust.
 
+use crate::ffi::hashing::{SC_MD5_LEN, SC_SHA256_LEN};
 use base64::{self, Engine};
 use std::ffi::{c_char, CStr};
 use std::fs::{File, OpenOptions};
@@ -150,11 +151,14 @@ unsafe fn process_md5_set(
         Ok(rs) => rs,
         Err(_) => return -1,
     };
+    if md5_string.len() != SC_MD5_LEN {
+        return -1;
+    }
 
     if no_rep {
-        SCDatasetAdd(set, md5_string.as_ptr(), 16);
+        SCDatasetAdd(set, md5_string.as_ptr(), SC_MD5_LEN as u32);
     } else if let Ok(val) = v[1].to_string().parse::<u16>() {
-        SCDatasetAddwRep(set, md5_string.as_ptr(), 16, &val);
+        SCDatasetAddwRep(set, md5_string.as_ptr(), SC_MD5_LEN as u32, &val);
     } else {
         SCFatalErrorOnInit!(
             "invalid datarep value {} in {}",
@@ -173,11 +177,14 @@ unsafe fn process_sha256_set(
         Ok(rs) => rs,
         Err(_) => return -1,
     };
+    if sha256_string.len() != SC_SHA256_LEN {
+        return -1;
+    }
 
     if no_rep {
-        SCDatasetAdd(set, sha256_string.as_ptr(), 32);
+        SCDatasetAdd(set, sha256_string.as_ptr(), SC_SHA256_LEN as u32);
     } else if let Ok(val) = v[1].to_string().parse::<u16>() {
-        SCDatasetAddwRep(set, sha256_string.as_ptr(), 32, &val);
+        SCDatasetAddwRep(set, sha256_string.as_ptr(), SC_SHA256_LEN as u32, &val);
     } else {
         SCFatalErrorOnInit!(
             "invalid datarep value {} in {}",
@@ -219,10 +226,13 @@ unsafe fn process_ipv6_set(
 ) -> i32 {
     let ipv6 = match Ipv6Addr::from_str(v[0]) {
         Ok(a) => a,
-        Err(_) => {
-            SCFatalErrorOnInit!("invalid Ipv6 value {} in {}", set_name, filename.display());
-            return -1;
-        }
+        Err(_) => match Ipv4Addr::from_str(v[0]) {
+            Ok(a) => a.to_ipv6_mapped(),
+            Err(_) => {
+                SCFatalErrorOnInit!("invalid Ipv6 value {} in {}", set_name, filename.display());
+                return -1;
+            }
+        },
     };
     let mut fin_ipv6 = ipv6;
 
@@ -268,14 +278,22 @@ fn read_or_create_file<P>(filename: P, fmode: &str) -> io::Result<io::Lines<io::
 where
     P: AsRef<Path>,
 {
-    let file: File = if fmode == "r" {
-        File::open(filename)?
+    let mut opts = OpenOptions::new();
+    if fmode == "r" {
+        opts.read(true);
     } else {
-        OpenOptions::new()
-            .append(true)
-            .create(true)
-            .read(true)
-            .open(filename)?
+        opts.append(true).create(true).read(true);
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(filename)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::other("Can only read from a regular file"));
+    }
+
     Ok(io::BufReader::new(file).lines())
 }

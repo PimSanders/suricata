@@ -1308,7 +1308,9 @@ static int SigTest23 (void)
 
     de_ctx->flags |= DE_QUIET;
 
-    de_ctx->sig_list = SigInit(de_ctx,"alert tcp any any -> any any (msg:\"FLOWBIT SET\"; content:\"/one/\"; flowbits:toggle,TEST.one; flowbits:noalert; sid:1;)");
+    de_ctx->sig_list =
+            SigInit(de_ctx, "alert tcp any any -> any any (msg:\"FLOWBIT SET\"; content:\"/one/\"; "
+                            "flowbits:set,TEST.one; flowbits:noalert; sid:1;)");
     if (de_ctx->sig_list == NULL) {
         result = 0;
         goto end;
@@ -4263,7 +4265,6 @@ end:
  *        any other packet of the stream */
 static int SigTestDropFlow03(void)
 {
-    int result = 0;
     Flow f;
     HtpState *http_state = NULL;
     uint8_t http_buf1[] = "POST /one HTTP/1.0\r\n"
@@ -4277,12 +4278,11 @@ static int SigTestDropFlow03(void)
     uint32_t http_buf2_len = sizeof(http_buf1) - 1;
 
     /* Set the engine mode to IPS */
-    EngineModeSetIPS();
+    EngineModeSetIPS(ENGINE_HOST_IS_ROUTER);
 
     TcpSession ssn;
     Packet *p1 = NULL;
     Packet *p2 = NULL;
-    Signature *s = NULL;
     ThreadVars tv;
     DetectEngineThreadCtx *det_ctx = NULL;
     AppLayerParserThreadCtx *alp_tctx = AppLayerParserThreadCtxAlloc();
@@ -4314,107 +4314,62 @@ static int SigTestDropFlow03(void)
     StreamTcpInitConfig(true);
 
     DetectEngineCtx *de_ctx = DetectEngineCtxInit();
-    if (de_ctx == NULL) {
-        goto end;
-    }
-
+    FAIL_IF_NULL(de_ctx);
     de_ctx->flags |= DE_QUIET;
 
-    s = de_ctx->sig_list = SigInit(de_ctx, "drop tcp any any -> any 80 "
-                                   "(msg:\"Test proto match\"; uricontent:\"one\";"
-                                   "sid:1;)");
-    if (s == NULL) {
-        goto end;
-    }
+    Signature *s = DetectEngineAppendSig(de_ctx, "drop tcp any any -> any 80 "
+                                                 "(msg:\"Test proto match\"; uricontent:\"one\";"
+                                                 "sid:1;)");
+    FAIL_IF_NULL(s);
 
     /* the no inspection flag should be set after the first sig gets triggered,
      * so the second packet should not match the next sig (because of no inspection) */
-    s = de_ctx->sig_list->next = SigInit(de_ctx, "alert tcp any any -> any 80 "
-                                   "(msg:\"Test proto match\"; uricontent:\"two\";"
-                                   "sid:2;)");
-    if (s == NULL) {
-        goto end;
-    }
+    s = DetectEngineAppendSig(de_ctx, "alert tcp any any -> any 80 "
+                                      "(msg:\"Test proto match\"; uricontent:\"two\";"
+                                      "sid:2;)");
+    FAIL_IF_NULL(s);
 
     SigGroupBuild(de_ctx);
     DetectEngineThreadCtxInit(&tv, (void *)de_ctx, (void *)&det_ctx);
 
     int r = AppLayerParserParse(
             NULL, alp_tctx, &f, ALPROTO_HTTP1, STREAM_TOSERVER, http_buf1, http_buf1_len);
-    if (r != 0) {
-        printf("toserver chunk 1 returned %" PRId32 ", expected 0: ", r);
-        goto end;
-    }
+    FAIL_IF(r != 0);
 
     http_state = f.alstate;
-    if (http_state == NULL) {
-        printf("no http state: ");
-        goto end;
-    }
+    FAIL_IF_NULL(http_state);
 
     /* do detect */
     SigMatchSignatures(&tv, de_ctx, det_ctx, p1);
-
-    if (!PacketAlertCheck(p1, 1)) {
-        printf("sig 1 didn't alert on p1, but it should: ");
-        goto end;
-    }
-
-    if ( !(p1->flow->flags & FLOW_ACTION_DROP)) {
-        printf("sig 1 alerted but flow was not flagged correctly: ");
-        goto end;
-    }
+    FAIL_IF(!PacketAlertCheck(p1, 1));
+    FAIL_IF(!(p1->flow->flags & FLOW_ACTION_DROP));
 
     /* Second part.. Let's feed with another packet */
-    if (StreamTcpCheckFlowDrops(p2) == 1) {
-        SCLogDebug("This flow/stream triggered a drop rule");
-        DecodeSetNoPacketInspectionFlag(p2);
-        StreamTcpDisableAppLayer(p2->flow);
-        p2->action |= ACTION_DROP;
-        /* return the segments to the pool */
-        StreamTcpSessionPktFree(p2);
-    }
+    FAIL_IF_NOT(StreamTcpCheckFlowDrops(p2) == 1);
 
+    SCLogDebug("This flow/stream triggered a drop rule");
+    DecodeSetNoPacketInspectionFlag(p2);
+    StreamTcpDisableAppLayer(p2->flow);
+    p2->action |= ACTION_DROP;
+    /* return the segments to the pool */
+    StreamTcpSessionPktFree(p2);
 
-    if ( !(p2->flags & PKT_NOPACKET_INSPECTION)) {
-        printf("The packet was not flagged with no-inspection: ");
-        goto end;
-    }
+    FAIL_IF(!(p2->flags & PKT_NOPACKET_INSPECTION));
 
     r = AppLayerParserParse(
             NULL, alp_tctx, &f, ALPROTO_HTTP1, STREAM_TOSERVER, http_buf2, http_buf2_len);
-    if (r != 0) {
-        printf("toserver chunk 2 returned %" PRId32 ", expected 0: ", r);
-        goto end;
-    }
+    FAIL_IF(r != 0);
 
     /* do detect */
     SigMatchSignatures(&tv, de_ctx, det_ctx, p2);
 
-    if (PacketAlertCheck(p2, 1)) {
-        printf("sig 1 alerted, but it should not since the no pkt inspection should be set: ");
-        goto end;
-    }
+    FAIL_IF(PacketAlertCheck(p2, 1));
+    FAIL_IF(PacketAlertCheck(p2, 2));
+    FAIL_IF(!(PacketTestAction(p2, ACTION_DROP)));
 
-    if (PacketAlertCheck(p2, 2)) {
-        printf("sig 2 alerted, but it should not since the no pkt inspection should be set: ");
-        goto end;
-    }
-
-    if (!(PacketTestAction(p2, ACTION_DROP))) {
-        printf("A \"drop\" action should be set from the flow to the packet: ");
-        goto end;
-    }
-
-    result = 1;
-
-end:
-    if (alp_tctx != NULL)
-        AppLayerParserThreadCtxFree(alp_tctx);
-    if (det_ctx != NULL)
-        DetectEngineThreadCtxDeinit(&tv, det_ctx);
-    if (de_ctx != NULL)
-        DetectEngineCtxFree(de_ctx);
+    AppLayerParserThreadCtxFree(alp_tctx);
+    DetectEngineThreadCtxDeinit(&tv, det_ctx);
+    DetectEngineCtxFree(de_ctx);
 
     StreamTcpFreeConfig(true);
     FLOW_DESTROY(&f);
@@ -4425,7 +4380,7 @@ end:
     /* Restore mode to IDS */
     EngineModeSetIDS();
     StatsThreadCleanup(&tv.stats);
-    return result;
+    PASS;
 }
 
 /** \test ICMP packet shouldn't be matching port based sig
@@ -4674,10 +4629,190 @@ static int DetectAddressYamlParsing04 (void)
     PASS;
 }
 
+/** \internal
+ * \brief fill a synthetic signature with the fields the LTE coverage helpers read.
+ */
+static void DetectFwLteCoverageTestInitSig(
+        Signature *s, const uint32_t id, const uint8_t hook, const bool lte, const bool firewall)
+{
+    memset(s, 0, sizeof(*s));
+    s->id = id;
+    s->iid = (SigIntId)id;
+    s->app_progress_hook = hook;
+    s->flags = SIG_FLAG_SRC_ANY | SIG_FLAG_DST_ANY | SIG_FLAG_SP_ANY | SIG_FLAG_DP_ANY;
+    if (lte) {
+        s->flags |= SIG_FLAG_FW_HOOK_LTE;
+    }
+    if (firewall) {
+        s->flags |= SIG_FLAG_FIREWALL;
+    }
+}
+
+/** \test DetectFwBuildLteCoverage/DetectFwOtherLteCoversHook on synthetic rules */
+static int DetectFwLteCoverageTest01(void)
+{
+    struct DetectFirewallAppTxState fw_state = { 0 };
+    DetectEngineThreadCtx det_ctx = { 0 };
+    RuleMatchCandidateTx candidates[4] = { 0 };
+    det_ctx.tx_candidates = candidates;
+
+    Packet p = { 0 };
+    Flow f = { 0 };
+
+    Signature lte_a, lte_b, non_lte, td_lte;
+    DetectFwLteCoverageTestInitSig(&lte_a, 1, 3, true, true);
+    DetectFwLteCoverageTestInitSig(&lte_b, 2, 3, true, true);
+    DetectFwLteCoverageTestInitSig(&non_lte, 3, 2, false, true);
+    /* threat detection rule with a lower-bound hook: not firewall coverage */
+    DetectFwLteCoverageTestInitSig(&td_lte, 4, 2, true, false);
+
+    candidates[0].s = &lte_a;
+    candidates[0].id = lte_a.iid;
+    candidates[1].s = &lte_b;
+    candidates[1].id = lte_b.iid;
+    candidates[2].s = &non_lte;
+    candidates[2].id = non_lte.iid;
+    candidates[3].s = &td_lte;
+    candidates[3].id = td_lte.iid;
+
+    DetectFwBuildLteCoverage(&det_ctx, &p, &f, &fw_state, 4);
+
+    /* both LTE rules cover their own hook and every prior hook */
+    for (uint16_t h = 0; h <= 3; h++) {
+        FAIL_IF(det_ctx.fw_lte_cover[h] != 2);
+    }
+    FAIL_IF(det_ctx.fw_lte_cover[4] != 0);
+    FAIL_IF_NOT(candidates[0].fw_lte_counted);
+    FAIL_IF_NOT(candidates[1].fw_lte_counted);
+    FAIL_IF(candidates[2].fw_lte_counted);
+    FAIL_IF(candidates[3].fw_lte_counted);
+
+    /* a non-LTE rule is covered by any pending LTE rule; a counted LTE rule
+     * needs a coverage greater than itself (covered > 1) */
+    FAIL_IF_NOT(DetectFwOtherLteCoversHook(&det_ctx, &fw_state, &non_lte, false));
+    FAIL_IF_NOT(DetectFwOtherLteCoversHook(&det_ctx, &fw_state, &lte_a, true));
+
+    /* an uncounted LTE candidate carries no own count: the other rule alone
+     * already covers the hook */
+    FAIL_IF_NOT(DetectFwOtherLteCoversHook(&det_ctx, &fw_state, &lte_a, false));
+
+    /* a hook covered by exactly one other rule: counted needs 2, uncounted
+     * is already covered */
+    struct DetectFirewallAppTxState one = { 0 };
+    one.fw_lte_cover_active = true;
+    memset(det_ctx.fw_lte_cover, 0, sizeof(det_ctx.fw_lte_cover));
+    det_ctx.fw_lte_cover[3] = 1; /* lte_a's hook */
+    FAIL_IF(DetectFwOtherLteCoversHook(&det_ctx, &one, &lte_a, true));
+    FAIL_IF_NOT(DetectFwOtherLteCoversHook(&det_ctx, &one, &lte_a, false));
+
+    /* out-of-range hook is rejected defensively without crashing */
+    Signature out_of_range;
+    DetectFwLteCoverageTestInitSig(&out_of_range, 4, APP_LAYER_MAX_PROGRESS, true, true);
+    FAIL_IF(DetectFwOtherLteCoversHook(&det_ctx, &fw_state, &out_of_range, true));
+
+    PASS;
+}
+
+/** \test DetectFwRetireLteRule decrements only its own hook range */
+static int DetectFwLteCoverageTest02(void)
+{
+    struct DetectFirewallAppTxState fw_state = { 0 };
+    DetectEngineThreadCtx det_ctx = { 0 };
+    RuleMatchCandidateTx candidates[2] = { 0 };
+    det_ctx.tx_candidates = candidates;
+
+    Packet p = { 0 };
+    Flow f = { 0 };
+
+    Signature lte_a, lte_b;
+    DetectFwLteCoverageTestInitSig(&lte_a, 1, 1, true, true);
+    DetectFwLteCoverageTestInitSig(&lte_b, 2, 4, true, true);
+
+    candidates[0].s = &lte_a;
+    candidates[0].id = lte_a.iid;
+    candidates[1].s = &lte_b;
+    candidates[1].id = lte_b.iid;
+
+    DetectFwBuildLteCoverage(&det_ctx, &p, &f, &fw_state, 2);
+    FAIL_IF(det_ctx.fw_lte_cover[0] != 2);
+    FAIL_IF(det_ctx.fw_lte_cover[1] != 2);
+    FAIL_IF(det_ctx.fw_lte_cover[2] != 1);
+    FAIL_IF(det_ctx.fw_lte_cover[4] != 1);
+    FAIL_IF(det_ctx.fw_lte_cover[5] != 0);
+
+    /* retiring the short rule removes only its contribution */
+    DetectFwRetireLteRule(&det_ctx, &candidates[0]);
+    FAIL_IF(det_ctx.fw_lte_cover[0] != 1);
+    FAIL_IF(det_ctx.fw_lte_cover[1] != 1);
+    FAIL_IF(det_ctx.fw_lte_cover[2] != 1);
+    FAIL_IF(det_ctx.fw_lte_cover[3] != 1);
+    FAIL_IF(det_ctx.fw_lte_cover[4] != 1);
+    /* the retired rule no longer counts as its own coverage: it is covered
+     * by the still pending rule, while the stale counted state would read
+     * the single remaining count as its own */
+    FAIL_IF(candidates[0].fw_lte_counted);
+    FAIL_IF_NOT(
+            DetectFwOtherLteCoversHook(&det_ctx, &fw_state, &lte_a, candidates[0].fw_lte_counted));
+    FAIL_IF(DetectFwOtherLteCoversHook(&det_ctx, &fw_state, &lte_a, true));
+
+    DetectFwRetireLteRule(&det_ctx, &candidates[1]);
+    for (uint16_t h = 0; h <= 4; h++) {
+        FAIL_IF(det_ctx.fw_lte_cover[h] != 0);
+    }
+
+    PASS;
+}
+
+/** \test DetectFwCountAppendedLteRule dedup and counting */
+static int DetectFwLteCoverageTest03(void)
+{
+    struct DetectFirewallAppTxState fw_state = { 0 };
+    DetectEngineThreadCtx det_ctx = { 0 };
+    RuleMatchCandidateTx candidates[2] = { 0 };
+    det_ctx.tx_candidates = candidates;
+
+    Packet p = { 0 };
+    Flow f = { 0 };
+
+    Signature lte_a, lte_c, non_lte;
+    DetectFwLteCoverageTestInitSig(&lte_a, 1, 1, true, true);
+    DetectFwLteCoverageTestInitSig(&lte_c, 3, 2, true, true);
+    DetectFwLteCoverageTestInitSig(&non_lte, 4, 1, false, true);
+
+    /* the rule is already counted earlier in the list: must not count again */
+    candidates[0].s = &lte_a;
+    candidates[0].id = lte_a.iid;
+    candidates[0].fw_lte_counted = true;
+    DetectFwCountAppendedLteRule(&det_ctx, &p, &f, &fw_state, &lte_a, 1);
+    FAIL_IF(det_ctx.fw_lte_cover[0] != 0);
+    FAIL_IF(det_ctx.fw_lte_cover[1] != 0);
+    FAIL_IF(candidates[1].fw_lte_counted);
+
+    /* a non-LTE rule does not increase coverage */
+    DetectFwCountAppendedLteRule(&det_ctx, &p, &f, &fw_state, &non_lte, 1);
+    FAIL_IF(det_ctx.fw_lte_cover[0] != 0);
+
+    /* a new LTE rule covers its own hook and every prior hook */
+    candidates[1].s = &lte_c;
+    candidates[1].id = lte_c.iid;
+    DetectFwCountAppendedLteRule(&det_ctx, &p, &f, &fw_state, &lte_c, 1);
+    FAIL_IF(det_ctx.fw_lte_cover[0] != 1);
+    FAIL_IF(det_ctx.fw_lte_cover[1] != 1);
+    FAIL_IF(det_ctx.fw_lte_cover[2] != 1);
+    FAIL_IF(det_ctx.fw_lte_cover[3] != 0);
+    FAIL_IF_NOT(candidates[1].fw_lte_counted);
+
+    PASS;
+}
+
 void SigRegisterTests(void)
 {
     SigParseRegisterTests();
     IPOnlyRegisterTests();
+
+    UtRegisterTest("DetectFwLteCoverageTest01", DetectFwLteCoverageTest01);
+    UtRegisterTest("DetectFwLteCoverageTest02", DetectFwLteCoverageTest02);
+    UtRegisterTest("DetectFwLteCoverageTest03", DetectFwLteCoverageTest03);
 
     UtRegisterTest("SigTest01", SigTest01);
     UtRegisterTest("SigTest02 -- Offset/Depth match", SigTest02);

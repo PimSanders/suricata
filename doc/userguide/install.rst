@@ -63,13 +63,24 @@ Common configure options
 Dependencies and compilation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Ubuntu/Debian
-"""""""""""""
+Debian 13+
+""""""""""
 
 .. note:: The following instructions require ``sudo`` to be installed.
 
-.. literalinclude:: ../../scripts/docs-ubuntu-debian-minimal-build.sh
-    :caption: Minimal dependencies for Ubuntu/Debian
+.. literalinclude:: ../../scripts/docs-debian-minimal-build.sh
+    :caption: Minimal dependencies for Debian
+    :language: bash
+    :start-after: # install-guide-documentation tag start: Minimal dependencies
+    :end-before: # install-guide-documentation tag end: Minimal dependencies
+
+Ubuntu
+""""""
+
+.. note:: The following instructions require ``sudo`` to be installed.
+
+.. literalinclude:: ../../scripts/docs-ubuntu-minimal-build.sh
+    :caption: Minimal dependencies for Ubuntu
     :language: bash
     :start-after: # install-guide-documentation tag start: Minimal dependencies
     :end-before: # install-guide-documentation tag end: Minimal dependencies
@@ -124,15 +135,7 @@ Rust support
   Rust packages can be found in package managers but some distributions
   don't provide Rust or provide outdated Rust packages.
   In case of insufficient version you can install Rust directly
-  from the Rust project itself::
-
-    1) Install Rust https://www.rust-lang.org/en-US/install.html
-    2) Install cbindgen - if the cbindgen is not found in the repository
-       or the cbindgen version is lower than required, it can be
-       alternatively installed as: cargo install --force cbindgen
-    3) Make sure the cargo path is within your PATH environment
-       echo 'export PATH="~/.cargo/bin:${PATH}"' >> ~/.bashrc
-       export PATH="~/.cargo/bin:${PATH}"
+  from the Rust project itself at https://rust-lang.org/tools/install/.
 
 Auto-Setup
 ^^^^^^^^^^

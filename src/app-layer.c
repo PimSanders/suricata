@@ -37,7 +37,6 @@
 #include "app-layer-events.h"
 #include "stream-tcp-reassemble.h"
 #include "stream-tcp-private.h"
-#include "stream-tcp-inline.h"
 #include "stream-tcp.h"
 #include "flow.h"
 #include "flow-util.h"
@@ -47,9 +46,13 @@
 #include "util-print.h"
 #include "util-profiling.h"
 #include "util-validate.h"
-#include "decode-events.h"
 #include "app-layer-htp-mem.h"
 #include "util-exception-policy.h"
+#include "counters.h"
+#include "decode-tcp.h"
+#include "host.h"
+#include "packet-queue.h"
+#include "util-exception-policy-types.h"
 
 extern bool g_stats_eps_per_app_proto_errors;
 /**
@@ -640,6 +643,8 @@ static int TCPProtoDetect(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
                     ssn->data_first_seen_dir = APP_LAYER_DATA_ALREADY_SENT_TO_APP_LAYER;
 
                 if (*alproto_otherdir != ALPROTO_FAILED) {
+                    /* before the parse: a parser error resets the depth */
+                    TcpSessionSetReassemblyDepth(ssn, AppLayerParserGetStreamDepth(f));
                     PACKET_PROFILING_APP_START(app_tctx, f->alproto);
                     int r = AppLayerParserParse(tv, app_tctx->alp_tctx, f,
                             f->alproto, flags,
@@ -652,8 +657,6 @@ static int TCPProtoDetect(ThreadVars *tv, TcpReassemblyThreadCtx *ra_ctx,
 
                     SCAppLayerDecoderEventsSetEventRaw(
                             &p->app_layer_events, APPLAYER_DETECT_PROTOCOL_ONLY_ONE_DIRECTION);
-                    TcpSessionSetReassemblyDepth(ssn,
-                            AppLayerParserGetStreamDepth(f));
                     AppLayerIncFlowCounter(tv, f);
 
                     *alproto = *alproto_otherdir;
@@ -955,7 +958,10 @@ int AppLayerHandleUdp(ThreadVars *tv, AppLayerThreadCtx *tctx, Packet *p, Flow *
 
         // parse the data if we recognized one protocol
         if (f->alproto != ALPROTO_UNKNOWN && f->alproto != ALPROTO_FAILED) {
-            if (reverse_flow) {
+            /* reverse the flow if protocol detection told us so, but only if
+             * no protocol was detected on the other side, whose data would
+             * have been parsed in the current direction. */
+            if (reverse_flow && !AppProtoIsValid(*alproto_otherdir)) {
                 SCLogDebug("reversing flow after proto detect told us so");
                 PacketSwap(p);
                 FlowSwap(f);
@@ -1072,6 +1078,7 @@ static void AppLayerNamesSetup(void)
     AppProtoRegisterProtoString(ALPROTO_LDAP, "ldap");
     AppProtoRegisterProtoString(ALPROTO_DOH2, "doh2");
     AppProtoRegisterProtoString(ALPROTO_MDNS, "mdns");
+    AppProtoRegisterProtoString(ALPROTO_LLMNR, "llmnr");
     AppProtoRegisterProtoString(ALPROTO_TEMPLATE, "template");
     AppProtoRegisterProtoString(ALPROTO_RDP, "rdp");
     AppProtoRegisterProtoString(ALPROTO_HTTP2, "http2");
@@ -1240,7 +1247,16 @@ void AppLayerSetupCounters(void)
         for (AppProto alproto = 0; alproto < g_alproto_max; alproto++) {
             if (alprotos[alproto] == 1) {
                 const char *tx_str = "app_layer.tx.";
-                const char *alproto_str = AppLayerGetProtoName(alproto);
+                const char *alproto_raw = AppLayerGetProtoName(alproto);
+                char alproto_str[32];
+                for (size_t i = 0; i < 32; i++) {
+                    alproto_str[i] = alproto_raw[i];
+                    if (alproto_str[i] == 0) {
+                        break;
+                    } else if (alproto_str[i] == '-') {
+                        alproto_str[i] = '_';
+                    }
+                }
 
                 memset(ipprotos_all, 0, sizeof(ipprotos_all));
                 AppLayerProtoDetectSupportedIpprotos(alproto, ipprotos_all);
@@ -1386,10 +1402,6 @@ void AppLayerDeSetupCounters(void)
 /***** Unittests *****/
 
 #ifdef UNITTESTS
-#include "pkt-var.h"
-#include "stream-tcp-util.h"
-#include "stream.h"
-#include "util-unittest.h"
 
 #define TEST_START                                                                                 \
     Packet *p = PacketGetFromAlloc();                                                              \

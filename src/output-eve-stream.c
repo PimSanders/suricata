@@ -43,14 +43,12 @@
 
 #include "stream-tcp.h"
 
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 #include "util-classification-config.h"
 #include "util-privs.h"
 #include "util-print.h"
 #include "util-proto-name.h"
 #include "util-logopenfile.h"
-#include "util-time.h"
 #include "util-buffer.h"
 
 #include "action-globals.h"
@@ -260,7 +258,17 @@ void EveAddFlowTcpFlags(const TcpSession *ssn, const char *name, SCJsonBuilder *
 
 static void LogStreamSB(const StreamingBuffer *sb, SCJsonBuilder *js)
 {
+    /* main region allocation. A region is a dense map of the stream, so the
+     * allocation covers the holes between captured data: comparing it with
+     * `sb_region_data` shows how sparsely it is used. */
     SCJbSetUint(js, "sb_region_size", sb->region.buf_size);
+    /* contiguous data of the main region, relative to its start */
+    SCJbSetUint(js, "sb_region_data", sb->region.buf_offset);
+    /* consumed bytes a deferred slide has not physically compacted yet */
+    SCJbSetUint(js, "sb_region_defer", sb->defer);
+    /* tracked bytes of all regions, so >= sb_region_data when there are aux
+     * regions */
+    SCJbSetUint(js, "sb_tracked", sb->sbb_size);
 }
 
 static void LogStream(const TcpStream *stream, SCJsonBuilder *js)
@@ -303,7 +311,7 @@ static int EveStreamLogger(ThreadVars *tv, void *thread_data, const Packet *p)
     EveStreamOutputCtx *ctx = td->stream_ctx;
 
     JsonAddrInfo addr = json_addr_info_zero;
-    JsonAddrInfoInit(p, LOG_DIR_PACKET, &addr);
+    JsonAddrInfoInit(p, LOG_DIR_PACKET, &addr, &ctx->eve_ctx->cfg);
 
     SCJsonBuilder *js = CreateEveHeader(p, LOG_DIR_PACKET, "stream_tcp", &addr, ctx->eve_ctx);
     if (unlikely(js == NULL))
@@ -338,12 +346,12 @@ static int EveStreamLogger(ThreadVars *tv, void *thread_data, const Packet *p)
         SCJbSetUint(js, "tcpseq", TCP_GET_RAW_SEQ(tcph));
         SCJbSetUint(js, "tcpack", TCP_GET_RAW_ACK(tcph));
         SCJbSetUint(js, "tcpwin", TCP_GET_RAW_WINDOW(tcph));
-        SCJbSetBool(js, "syn", TCP_ISSET_FLAG_RAW_SYN(tcph) ? true : false);
-        SCJbSetBool(js, "ack", TCP_ISSET_FLAG_RAW_ACK(tcph) ? true : false);
-        SCJbSetBool(js, "psh", TCP_ISSET_FLAG_RAW_PUSH(tcph) ? true : false);
-        SCJbSetBool(js, "rst", TCP_ISSET_FLAG_RAW_RST(tcph) ? true : false);
-        SCJbSetBool(js, "urg", TCP_ISSET_FLAG_RAW_URG(tcph) ? true : false);
-        SCJbSetBool(js, "fin", TCP_ISSET_FLAG_RAW_FIN(tcph) ? true : false);
+        SCJbSetBool(js, "syn", TCP_ISSET_FLAG_RAW_SYN(tcph));
+        SCJbSetBool(js, "ack", TCP_ISSET_FLAG_RAW_ACK(tcph));
+        SCJbSetBool(js, "psh", TCP_ISSET_FLAG_RAW_PUSH(tcph));
+        SCJbSetBool(js, "rst", TCP_ISSET_FLAG_RAW_RST(tcph));
+        SCJbSetBool(js, "urg", TCP_ISSET_FLAG_RAW_URG(tcph));
+        SCJbSetBool(js, "fin", TCP_ISSET_FLAG_RAW_FIN(tcph));
         SCJbSetUint(js, "tcpres", TCP_GET_RAW_X2(tcph));
         SCJbSetUint(js, "tcpurgp", TCP_GET_RAW_URG_POINTER(tcph));
 
@@ -454,7 +462,6 @@ void EveStreamLogRegister(void)
 {
     OutputPacketLoggerFunctions output_logger_functions = {
         .LogFunc = EveStreamLogger,
-        .FlushFunc = OutputJsonLogFlush,
         .ConditionFunc = EveStreamLogCondition,
         .ThreadInitFunc = EveStreamLogThreadInit,
         .ThreadDeinitFunc = EveStreamLogThreadDeinit,

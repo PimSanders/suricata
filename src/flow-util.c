@@ -44,6 +44,7 @@
 
 #include "decode-icmpv4.h"
 
+#include "util-device-private.h"
 #include "util-validate.h"
 
 /** \brief allocate a flow
@@ -56,7 +57,7 @@
 Flow *FlowAlloc(void)
 {
     Flow *f;
-    size_t size = sizeof(Flow) + FlowStorageSize();
+    size_t size = sizeof(Flow) + SCFlowStorageSize();
 
     if (!(FLOW_CHECK_MEMCAP(size))) {
         return NULL;
@@ -86,7 +87,7 @@ void FlowFree(Flow *f)
     FLOW_DESTROY(f);
     SCFree(f);
 
-    size_t size = sizeof(Flow) + FlowStorageSize();
+    size_t size = sizeof(Flow) + SCFlowStorageSize();
     (void) SC_ATOMIC_SUB(flow_memuse, size);
 }
 
@@ -151,12 +152,13 @@ void FlowInit(ThreadVars *tv, Flow *f, const Packet *p)
 
     f->proto = p->proto;
     f->recursion_level = p->recursion_level;
+    f->tunnel_id = p->tunnel_id;
     memcpy(&f->vlan_id[0], &p->vlan_id[0], sizeof(f->vlan_id));
     f->vlan_idx = p->vlan_idx;
 
     f->thread_id[0] = (FlowThreadId)tv->id;
 
-    f->livedev = p->livedev;
+    f->livedev_id = p->livedev_id;
 
     if (PacketIsIPv4(p)) {
         const IPV4Hdr *ip4h = PacketGetIPv4(p);
@@ -201,15 +203,15 @@ void FlowInit(ThreadVars *tv, Flow *f, const Packet *p)
     f->timeout_policy = FlowGetTimeoutPolicy(f);
 
     if (MacSetFlowStorageEnabled()) {
-        DEBUG_VALIDATE_BUG_ON(FlowGetStorageById(f, MacSetGetFlowStorageID()) != NULL);
+        DEBUG_VALIDATE_BUG_ON(SCFlowGetStorageById(f, MacSetGetFlowStorageID()) != NULL);
         MacSet *ms = MacSetInit(10);
-        FlowSetStorageById(f, MacSetGetFlowStorageID(), ms);
+        SCFlowSetStorageById(f, MacSetGetFlowStorageID(), ms);
     }
 
     if (FlowRateStorageEnabled()) {
-        DEBUG_VALIDATE_BUG_ON(FlowGetStorageById(f, FlowRateGetStorageID()) != NULL);
+        DEBUG_VALIDATE_BUG_ON(SCFlowGetStorageById(f, FlowRateGetStorageID()) != NULL);
         FlowRateStore *frs = FlowRateStoreInit();
-        FlowSetStorageById(f, FlowRateGetStorageID(), frs);
+        SCFlowSetStorageById(f, FlowRateGetStorageID(), frs);
     }
 
     SCFlowRunInitCallbacks(tv, f, p);
@@ -217,9 +219,9 @@ void FlowInit(ThreadVars *tv, Flow *f, const Packet *p)
     SCReturn;
 }
 
-FlowStorageId g_bypass_info_id = { .id = -1 };
+SCFlowStorageId g_bypass_info_id = { .id = -1 };
 
-FlowStorageId GetFlowBypassInfoID(void)
+SCFlowStorageId GetFlowBypassInfoID(void)
 {
     return g_bypass_info_id;
 }
@@ -239,8 +241,7 @@ static void FlowBypassFree(void *x)
 
 void RegisterFlowBypassInfo(void)
 {
-    g_bypass_info_id = FlowStorageRegister("bypass_counters", sizeof(void *),
-                                              NULL, FlowBypassFree);
+    g_bypass_info_id = SCFlowStorageRegister("bypass_counters", FlowBypassFree);
 }
 
 void FlowEndCountersRegister(ThreadVars *t, FlowEndCounters *fec)

@@ -143,10 +143,7 @@ ExceptionPolicyStatsSetts flow_memcap_eps_stats = {
  */
 PacketAlert *PacketAlertCreate(void)
 {
-    PacketAlert *pa_array = SCCalloc(packet_alert_max, sizeof(PacketAlert));
-    DEBUG_VALIDATE_BUG_ON(pa_array == NULL);
-
-    return pa_array;
+    return SCCalloc(packet_alert_max, sizeof(PacketAlert));
 }
 
 void PacketAlertRecycle(PacketAlert *pa_array, uint16_t cnt)
@@ -166,6 +163,16 @@ void PacketAlertRecycle(PacketAlert *pa_array, uint16_t cnt)
     }
 }
 
+/** \brief Release the alert context the drop slot owns, then invalidate the slot.
+ *  Not an `alerts[]` entry, so clearing `action` alone leaves it owning the chain;
+ *  `action` is the guard consumers read, so a leaked slot still reads as empty.
+ */
+void PacketAlertDropReset(Packet *p)
+{
+    PacketAlertRecycle(&p->alerts.drop, 1);
+    p->alerts.drop.action = 0;
+}
+
 void PacketAlertFree(PacketAlert *pa_array)
 {
     if (pa_array == NULL)
@@ -182,11 +189,16 @@ void PacketAlertFree(PacketAlert *pa_array)
     SCFree(pa_array);
 }
 
-static int DecodeTunnel(ThreadVars *, DecodeThreadVars *, Packet *, const uint8_t *, uint32_t,
-        enum DecodeTunnelProto) WARN_UNUSED;
+static int DecodeTunnel(ThreadVars *, DecodeThreadVars *, Packet *, Packet *, const uint8_t *,
+        uint32_t, enum SCPacketTunnelProto) WARN_UNUSED;
 
-static int DecodeTunnel(ThreadVars *tv, DecodeThreadVars *dtv, Packet *p, const uint8_t *pkt,
-        uint32_t len, enum DecodeTunnelProto proto)
+/**
+ * \param parent the packet the tunnel packet \a p was found in. A tunnel packet
+ *        that fails to decode is discarded together with its events, so a
+ *        decoder sets an event that must reach detection on \a parent.
+ */
+static int DecodeTunnel(ThreadVars *tv, DecodeThreadVars *dtv, Packet *p, Packet *parent,
+        const uint8_t *pkt, uint32_t len, enum SCPacketTunnelProto proto)
 {
     switch (proto) {
         case DECODE_TUNNEL_PPP:
@@ -196,16 +208,19 @@ static int DecodeTunnel(ThreadVars *tv, DecodeThreadVars *dtv, Packet *p, const 
             return DecodeIPV4(tv, dtv, p, pkt, (uint16_t)len);
         case DECODE_TUNNEL_IPV6:
         case DECODE_TUNNEL_IPV6_TEREDO:
-            DEBUG_VALIDATE_BUG_ON(len > UINT16_MAX);
-            return DecodeIPV6(tv, dtv, p, pkt, (uint16_t)len);
+            return DecodeIPV6(tv, dtv, p, pkt, len);
         case DECODE_TUNNEL_VLAN:
             return DecodeVLAN(tv, dtv, p, pkt, len);
         case DECODE_TUNNEL_ETHERNET:
             return DecodeEthernet(tv, dtv, p, pkt, len);
+        case DECODE_TUNNEL_ERSPANIII:
+            return DecodeERSPANTypeIII(tv, dtv, p, parent, pkt, len);
         case DECODE_TUNNEL_ERSPANII:
-            return DecodeERSPAN(tv, dtv, p, pkt, len);
+            return DecodeERSPAN(tv, dtv, p, parent, pkt, len);
         case DECODE_TUNNEL_ERSPANI:
-            return DecodeERSPANTypeI(tv, dtv, p, pkt, len);
+            return DecodeERSPANTypeI(tv, dtv, p, parent, pkt, len);
+        case DECODE_TUNNEL_VXLAN:
+            return DecodeEthernet(tv, dtv, p, pkt, len);
         case DECODE_TUNNEL_NSH:
             return DecodeNSH(tv, dtv, p, pkt, len);
         case DECODE_TUNNEL_ARP:
@@ -265,7 +280,10 @@ Packet *PacketGetFromAlloc(void)
     if (unlikely(p == NULL)) {
         return NULL;
     }
-    PacketInit(p);
+    if (!PacketInit(p)) {
+        SCFree(p);
+        return NULL;
+    }
     p->ReleasePacket = PacketFree;
 
     SCLogDebug("allocated a new packet only using alloc...");
@@ -355,7 +373,11 @@ inline int PacketCopyDataOffset(Packet *p, uint32_t offset, const uint8_t *data,
             memcpy(GET_PKT_DIRECT_DATA(p) + offset, data, datalen);
         } else {
             /* here we need a dynamic allocation */
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+            p->ext_pkt = SCMalloc(offset + datalen);
+#else
             p->ext_pkt = SCMalloc(MAX_PAYLOAD_SIZE);
+#endif
             if (unlikely(p->ext_pkt == NULL)) {
                 SET_PKT_LEN(p, 0);
                 return -1;
@@ -384,18 +406,27 @@ inline int PacketCopyData(Packet *p, const uint8_t *pktdata, uint32_t pktlen)
     return PacketCopyDataOffset(p, 0, pktdata, pktlen);
 }
 
-/**
- *  \brief Setup a pseudo packet (tunnel)
- *
- *  \param parent parent packet for this pseudo pkt
- *  \param pkt raw packet data
- *  \param len packet data length
- *  \param proto protocol of the tunneled packet
- *
- *  \retval p the pseudo packet or NULL if out of memory
- */
-Packet *PacketTunnelPktSetup(ThreadVars *tv, DecodeThreadVars *dtv, Packet *parent,
-                             const uint8_t *pkt, uint32_t len, enum DecodeTunnelProto proto)
+static void *decode_tunnels_map;
+
+void PacketSetTunnelId(Packet *p, uint32_t session)
+{
+    if (p->tunnel_id) {
+        // set only the tunnel id for the first layer of encapsulation
+        return;
+    }
+    if (decode_tunnels_map == NULL || p->root == NULL || !PacketIsIPv4(p->root)) {
+        p->tunnel_id = 0;
+        return;
+    }
+    struct flowtunnel_keys k = {};
+    k.src = htonl(GET_IPV4_SRC_ADDR_U32(p->root));
+    k.dst = htonl(GET_IPV4_DST_ADDR_U32(p->root));
+    k.session = session;
+    k.tunnel_proto = (uint8_t)p->tproto;
+    p->tunnel_id = DecodeTunnelsId(decode_tunnels_map, k);
+}
+Packet *PacketTunnelPktSetupWithSession(ThreadVars *tv, DecodeThreadVars *dtv, Packet *parent,
+        const uint8_t *pkt, uint32_t len, enum SCPacketTunnelProto proto, uint32_t *session)
 {
     int ret;
 
@@ -421,21 +452,25 @@ Packet *PacketTunnelPktSetup(ThreadVars *tv, DecodeThreadVars *dtv, Packet *pare
     p->ts = parent->ts;
     p->datalink = DLT_RAW;
     p->tenant_id = parent->tenant_id;
-    p->livedev = parent->livedev;
+    p->livedev_id = parent->livedev_id;
 
     /* set the root ptr to the lowest layer */
     if (parent->root != NULL) {
         p->root = parent->root;
-        BUG_ON(parent->ttype != PacketTunnelChild);
+        BUG_ON(!PacketIsTunnelChild(parent));
     } else {
         p->root = parent;
         parent->ttype = PacketTunnelRoot;
     }
     /* tell new packet it's part of a tunnel */
     p->ttype = PacketTunnelChild;
+    p->tproto = (uint8_t)proto;
+    p->tunnel_id = parent->tunnel_id;
+    if (session) {
+        PacketSetTunnelId(p, *session);
+    }
 
-    ret = DecodeTunnel(tv, dtv, p, GET_PKT_DATA(p),
-                       GET_PKT_LEN(p), proto);
+    ret = DecodeTunnel(tv, dtv, p, parent, GET_PKT_DATA(p), GET_PKT_LEN(p), proto);
 
     if (unlikely(ret != TM_ECODE_OK) ||
             (proto == DECODE_TUNNEL_IPV6_TEREDO && (p->flags & PKT_IS_INVALID)))
@@ -458,6 +493,22 @@ Packet *PacketTunnelPktSetup(ThreadVars *tv, DecodeThreadVars *dtv, Packet *pare
      * check it against the ip/port/other header checks though */
     DecodeSetNoPayloadInspectionFlag(parent);
     SCReturnPtr(p, "Packet");
+}
+
+/**
+ *  \brief Setup a pseudo packet (tunnel)
+ *
+ *  \param parent parent packet for this pseudo pkt
+ *  \param pkt raw packet data
+ *  \param len packet data length
+ *  \param proto protocol of the tunneled packet
+ *
+ *  \retval p the pseudo packet or NULL if out of memory
+ */
+Packet *PacketTunnelPktSetup(ThreadVars *tv, DecodeThreadVars *dtv, Packet *parent,
+        const uint8_t *pkt, uint32_t len, enum SCPacketTunnelProto proto)
+{
+    return PacketTunnelPktSetupWithSession(tv, dtv, parent, pkt, len, proto, NULL);
 }
 
 /**
@@ -487,7 +538,7 @@ Packet *PacketDefragPktSetup(Packet *parent, const uint8_t *pkt, uint32_t len, u
     /* set the root ptr to the lowest layer */
     if (parent->root != NULL) {
         p->root = parent->root;
-        BUG_ON(parent->ttype != PacketTunnelChild);
+        BUG_ON(!PacketIsTunnelChild(parent));
     } else {
         p->root = parent;
         // we set parent->ttype later
@@ -495,16 +546,27 @@ Packet *PacketDefragPktSetup(Packet *parent, const uint8_t *pkt, uint32_t len, u
     /* tell new packet it's part of a tunnel */
     p->ttype = PacketTunnelChild;
 
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    if (!p->ext_pkt) {
+        p->ext_pkt = SCMalloc(MAX_PAYLOAD_SIZE);
+        if (unlikely(p->ext_pkt == NULL)) {
+            PacketFreeOrRelease(p);
+            return NULL;
+        }
+    }
+#endif
     /* copy packet and set length, proto */
     if (pkt && len) {
         PacketCopyData(p, pkt, len);
     }
     p->recursion_level = parent->recursion_level; /* NOT incremented */
+    p->nb_decoded_layers = parent->nb_decoded_layers;
     p->ts = parent->ts;
     p->tenant_id = parent->tenant_id;
     memcpy(&p->vlan_id[0], &parent->vlan_id[0], sizeof(p->vlan_id));
     p->vlan_idx = parent->vlan_idx;
-    p->livedev = parent->livedev;
+    p->livedev_id = parent->livedev_id;
+    p->tunnel_id = parent->tunnel_id;
 
     SCReturnPtr(p, "Packet");
 }
@@ -548,11 +610,11 @@ void PacketBypassCallback(Packet *p)
 
         FlowBypassInfo *fc;
 
-        fc = FlowGetStorageById(p->flow, GetFlowBypassInfoID());
+        fc = SCFlowGetStorageById(p->flow, GetFlowBypassInfoID());
         if (fc == NULL) {
             fc = SCCalloc(sizeof(FlowBypassInfo), 1);
             if (fc) {
-                FlowSetStorageById(p->flow, GetFlowBypassInfoID(), fc);
+                SCFlowSetStorageById(p->flow, GetFlowBypassInfoID(), fc);
             } else {
                 return;
             }
@@ -613,6 +675,12 @@ void DecodeUnregisterCounters(void)
     SCMutexUnlock(&g_counter_table_mutex);
 }
 
+void DecodeGlobalConfigDeinit(void)
+{
+    DecodeTunnelsFree(decode_tunnels_map);
+    decode_tunnels_map = NULL;
+}
+
 static bool IsDefragMemcapExceptionPolicyStatsValid(enum ExceptionPolicy policy)
 {
     if (EngineModeIsIPS()) {
@@ -654,9 +722,15 @@ void DecodeRegisterPerfCounters(DecodeThreadVars *dtv, ThreadVars *tv)
 
     dtv->counter_udp = StatsRegisterCounter("decoder.udp", &tv->stats);
     dtv->counter_sctp = StatsRegisterCounter("decoder.sctp", &tv->stats);
+    dtv->counter_sctp_init = StatsRegisterCounter("sctp.init", &tv->stats);
+    dtv->counter_sctp_init_ack = StatsRegisterCounter("sctp.init_ack", &tv->stats);
+    dtv->counter_sctp_data = StatsRegisterCounter("sctp.data", &tv->stats);
+    dtv->counter_sctp_abort = StatsRegisterCounter("sctp.abort", &tv->stats);
+    dtv->counter_sctp_shutdown = StatsRegisterCounter("sctp.shutdown", &tv->stats);
     dtv->counter_esp = StatsRegisterCounter("decoder.esp", &tv->stats);
     dtv->counter_icmpv4 = StatsRegisterCounter("decoder.icmpv4", &tv->stats);
     dtv->counter_icmpv6 = StatsRegisterCounter("decoder.icmpv6", &tv->stats);
+    dtv->counter_igmp = StatsRegisterCounter("decoder.igmp", &tv->stats);
     dtv->counter_ppp = StatsRegisterCounter("decoder.ppp", &tv->stats);
     dtv->counter_pppoe = StatsRegisterCounter("decoder.pppoe", &tv->stats);
     dtv->counter_geneve = StatsRegisterCounter("decoder.geneve", &tv->stats);
@@ -761,7 +835,7 @@ void DecodeRegisterPerfCounters(DecodeThreadVars *dtv, ThreadVars *tv)
             }
 
             char name[256];
-            char *dot = strchr(DEvents[i].event_name, '.');
+            const char *dot = strchr(DEvents[i].event_name, '.');
             BUG_ON(!dot);
             snprintf(name, sizeof(name), "%s.%s",
                     stats_decoder_events_prefix, dot+1);
@@ -931,6 +1005,8 @@ const char *PacketDropReasonToString(enum PacketDropReason r)
             return "flow memcap";
         case PKT_DROP_REASON_FLOW_DROP:
             return "flow drop";
+        case PKT_DROP_REASON_EP_FLOW_DROP:
+            return "exception policy flow drop";
         case PKT_DROP_REASON_STREAM_ERROR:
             return "stream error";
         case PKT_DROP_REASON_STREAM_MEMCAP:
@@ -951,16 +1027,22 @@ const char *PacketDropReasonToString(enum PacketDropReason r)
             return "threshold detection_filter";
         case PKT_DROP_REASON_NFQ_ERROR:
             return "nfq error";
+        case PKT_DROP_REASON_CAPTURE_ERROR:
+            return "capture error";
         case PKT_DROP_REASON_INNER_PACKET:
             return "tunnel packet drop";
-        case PKT_DROP_REASON_DEFAULT_PACKET_POLICY:
-            return "default packet policy";
-        case PKT_DROP_REASON_DEFAULT_APP_POLICY:
-            return "default app policy";
-        case PKT_DROP_REASON_STREAM_PRE_HOOK:
-            return "pre stream hook";
-        case PKT_DROP_REASON_FLOW_PRE_HOOK:
-            return "pre flow hook";
+        case PKT_DROP_REASON_FW_RULES:
+            return "firewall rules";
+        case PKT_DROP_REASON_FW_DEFAULT_PACKET_POLICY:
+            return "firewall default packet policy";
+        case PKT_DROP_REASON_FW_DEFAULT_APP_POLICY:
+            return "firewall default app policy";
+        case PKT_DROP_REASON_FW_STREAM_PRE_HOOK:
+            return "firewall pre stream hook";
+        case PKT_DROP_REASON_FW_FLOW_PRE_HOOK:
+            return "firewall pre flow hook";
+        case PKT_DROP_REASON_FW_FLOW_DROP:
+            return "firewall flow drop";
         case PKT_DROP_REASON_NOT_SET:
         case PKT_DROP_REASON_MAX:
             return NULL;
@@ -981,6 +1063,8 @@ static const char *PacketDropReasonToJsonString(enum PacketDropReason r)
             return "ips.drop_reason.flow_memcap";
         case PKT_DROP_REASON_FLOW_DROP:
             return "ips.drop_reason.flow_drop";
+        case PKT_DROP_REASON_EP_FLOW_DROP:
+            return "ips.drop_reason.exception_policy_flow_drop";
         case PKT_DROP_REASON_STREAM_ERROR:
             return "ips.drop_reason.stream_error";
         case PKT_DROP_REASON_STREAM_MEMCAP:
@@ -1001,16 +1085,22 @@ static const char *PacketDropReasonToJsonString(enum PacketDropReason r)
             return "ips.drop_reason.threshold_detection_filter";
         case PKT_DROP_REASON_NFQ_ERROR:
             return "ips.drop_reason.nfq_error";
+        case PKT_DROP_REASON_CAPTURE_ERROR:
+            return "ips.drop_reason.capture_error";
         case PKT_DROP_REASON_INNER_PACKET:
             return "ips.drop_reason.tunnel_packet_drop";
-        case PKT_DROP_REASON_DEFAULT_PACKET_POLICY:
-            return "ips.drop_reason.default_packet_policy";
-        case PKT_DROP_REASON_DEFAULT_APP_POLICY:
-            return "ips.drop_reason.default_app_policy";
-        case PKT_DROP_REASON_STREAM_PRE_HOOK:
-            return "ips.drop_reason.pre_stream_hook";
-        case PKT_DROP_REASON_FLOW_PRE_HOOK:
-            return "ips.drop_reason.pre_flow_hook";
+        case PKT_DROP_REASON_FW_RULES:
+            return "firewall.drop_reason.rules";
+        case PKT_DROP_REASON_FW_STREAM_PRE_HOOK:
+            return "firewall.drop_reason.pre_stream_hook";
+        case PKT_DROP_REASON_FW_FLOW_PRE_HOOK:
+            return "firewall.drop_reason.pre_flow_hook";
+        case PKT_DROP_REASON_FW_FLOW_DROP:
+            return "firewall.drop_reason.flow_drop";
+        case PKT_DROP_REASON_FW_DEFAULT_PACKET_POLICY:
+            return "firewall.drop_reason.default_packet_policy";
+        case PKT_DROP_REASON_FW_DEFAULT_APP_POLICY:
+            return "firewall.drop_reason.default_app_policy";
         case PKT_DROP_REASON_NOT_SET:
         case PKT_DROP_REASON_MAX:
             return NULL;
@@ -1023,11 +1113,32 @@ typedef struct CaptureStats_ {
     StatsCounterId counter_ips_blocked;
     StatsCounterId counter_ips_rejected;
     StatsCounterId counter_ips_replaced;
+    StatsCounterId counter_fw_accepted;
+    StatsCounterId counter_fw_blocked;
+    StatsCounterId counter_fw_rejected;
 
     StatsCounterId counter_drop_reason[PKT_DROP_REASON_MAX];
 } CaptureStats;
 
 thread_local CaptureStats t_capture_stats;
+
+static bool VerdictByFirewall(const Packet *p)
+{
+    if (!EngineModeIsFirewall()) {
+        return false;
+    }
+    if (p->drop_reason >= PKT_DROP_REASON_FW_RULES) {
+        return true;
+    }
+    return false;
+}
+
+static bool PacketBypassed(const Packet *p)
+{
+    if ((p->flags & PKT_FW_BYPASSED) != 0)
+        return true;
+    return false;
+}
 
 void CaptureStatsUpdate(ThreadVars *tv, const Packet *p)
 {
@@ -1035,15 +1146,49 @@ void CaptureStatsUpdate(ThreadVars *tv, const Packet *p)
         return;
 
     CaptureStats *s = &t_capture_stats;
-    if (unlikely(PacketCheckAction(p, ACTION_REJECT_ANY))) {
-        StatsCounterIncr(&tv->stats, s->counter_ips_rejected);
-    } else if (unlikely(PacketCheckAction(p, ACTION_DROP))) {
-        StatsCounterIncr(&tv->stats, s->counter_ips_blocked);
-    } else if (unlikely(p->flags & PKT_STREAM_MODIFIED)) {
-        StatsCounterIncr(&tv->stats, s->counter_ips_replaced);
+
+    if (EngineModeIsFirewall()) {
+        /** The firewall mode and its stats counters should work as when there are two different
+         * devices for the firewall control and the IPS control.
+         * As such, if the firewall blocks a packet, it won't reach the IPS level of evaluation,
+         * so won't be counted in either stats.
+         * When the firewall accepts a packet, it can still be blocked, rejected or accepted by
+         * IPS rules and policies.
+         */
+        if (unlikely(PacketCheckAction(p, ACTION_REJECT_ANY))) {
+            if (VerdictByFirewall(p)) {
+                StatsCounterIncr(&tv->stats, s->counter_fw_rejected);
+            } else {
+                StatsCounterIncr(&tv->stats, s->counter_fw_accepted);
+                StatsCounterIncr(&tv->stats, s->counter_ips_rejected);
+            }
+        } else if (PacketCheckAction(p, ACTION_DROP)) {
+            if (VerdictByFirewall(p)) {
+                StatsCounterIncr(&tv->stats, s->counter_fw_blocked);
+            } else {
+                /* If a packet was dropped by IPS, it had to first be accepted by the firewall, to
+                 * reach the IPS flow control */
+                StatsCounterIncr(&tv->stats, s->counter_fw_accepted);
+                StatsCounterIncr(&tv->stats, s->counter_ips_blocked);
+            }
+        } else if (PacketCheckAction(p, ACTION_ACCEPT)) {
+            StatsCounterIncr(&tv->stats, s->counter_fw_accepted);
+            /* A packet bypassed by the firewall isn't seen by IPS */
+            if (!PacketBypassed(p))
+                StatsCounterIncr(&tv->stats, s->counter_ips_accepted);
+        }
     } else {
-        StatsCounterIncr(&tv->stats, s->counter_ips_accepted);
+        if (unlikely(PacketCheckAction(p, ACTION_REJECT_ANY))) {
+            StatsCounterIncr(&tv->stats, s->counter_ips_rejected);
+        } else if (unlikely(PacketCheckAction(p, ACTION_DROP))) {
+            StatsCounterIncr(&tv->stats, s->counter_ips_blocked);
+        } else if (unlikely(p->flags & PKT_STREAM_MODIFIED)) {
+            StatsCounterIncr(&tv->stats, s->counter_ips_replaced);
+        } else {
+            StatsCounterIncr(&tv->stats, s->counter_ips_accepted);
+        }
     }
+
     if (p->drop_reason != PKT_DROP_REASON_NOT_SET) {
         StatsCounterIncr(&tv->stats, s->counter_drop_reason[p->drop_reason]);
     }
@@ -1057,10 +1202,20 @@ void CaptureStatsSetup(ThreadVars *tv)
         s->counter_ips_blocked = StatsRegisterCounter("ips.blocked", &tv->stats);
         s->counter_ips_rejected = StatsRegisterCounter("ips.rejected", &tv->stats);
         s->counter_ips_replaced = StatsRegisterCounter("ips.replaced", &tv->stats);
-        for (int i = PKT_DROP_REASON_NOT_SET; i < PKT_DROP_REASON_MAX; i++) {
+        for (int i = PKT_DROP_REASON_NOT_SET; i <= PKT_DROP_REASON_NON_FW_MAX; i++) {
             const char *name = PacketDropReasonToJsonString(i);
             if (name != NULL)
                 s->counter_drop_reason[i] = StatsRegisterCounter(name, &tv->stats);
+        }
+        if (EngineModeIsFirewall()) {
+            s->counter_fw_accepted = StatsRegisterCounter("firewall.accepted", &tv->stats);
+            s->counter_fw_blocked = StatsRegisterCounter("firewall.blocked", &tv->stats);
+            s->counter_fw_rejected = StatsRegisterCounter("firewall.rejected", &tv->stats);
+            for (int i = PKT_DROP_REASON_FW_RULES; i < PKT_DROP_REASON_MAX; i++) {
+                const char *name = PacketDropReasonToJsonString(i);
+                if (name != NULL)
+                    s->counter_drop_reason[i] = StatsRegisterCounter(name, &tv->stats);
+            }
         }
     }
 }
@@ -1071,6 +1226,10 @@ void DecodeGlobalConfig(void)
     DecodeGeneveConfig();
     DecodeVXLANConfig();
     DecodeERSPANConfig();
+    decode_tunnels_map = DecodeTunnelsConfig();
+    if (decode_tunnels_map && (EngineModeIsIPS() || EngineModeIsFirewall())) {
+        SCLogWarning("Tunnels are not meant to be used in IPS or firewall mode");
+    }
     intmax_t value = 0;
     if (SCConfGetInt("decoder.max-layers", &value) == 1) {
         if (value < 0 || value > UINT8_MAX) {

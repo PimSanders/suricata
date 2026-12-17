@@ -1,3 +1,4 @@
+
 Upgrading
 =========
 
@@ -42,9 +43,99 @@ Major Changes
 - Encrypted quic traffic bypass is now independently controlled through
   ``app-layer.protocols.quic.encryption-handling`` setting. The setting can either
   be ``bypass``, ``track-only`` or ``full``.
+- Default value for ``stream.reassembly.depth`` when the value is not specified in
+  suricata.yaml is now 1 MiB instead of 0/unlimited.
+- Default value for ``app-layer.protocols.ftp.memcap`` when the value is not
+  specified in suricata.yaml is now 64 MiB instead of 0/unlimited. The limit
+  also covers FTP-DATA file buffering. An invalid value also keeps the 64 MiB
+  default. Set it to ``0`` to remove the limit.
+- SMTP now keeps at most 64 KiB and 1000 ``RCPT TO`` recipients per flow
+  (``max-rcpt-size``, ``max-rcpt``); recipients past either limit are not
+  logged or matched. See :ref:`suricata-yaml-configure-smtp`.
+- LLMNR protocol parser, logger and sticky buffers are implemented.
+- ERSPAN Type III (GRE protocol type ``0x22EB``) is now decoded. Only
+  Ethernet frames are supported; other frame types set the
+  ``erspan.unsupported_encapsulation`` decoder event.
+- IMAP is now parsed and logged by default, with unlimited reassembly unless
+  ``app-layer.protocols.imap.stream-depth`` is set. Configurations that keep
+  ``enabled: detection-only`` are unchanged. See :ref:`suricata-yaml-configure-imap`.
+- ``pgsql`` is no longer enabled by default. Previously, if the
+  ``app-layer.protocols.pgsql`` section was absent from suricata.yaml, the
+  parser would be enabled. It's now disabled by default. Simply enabling its EVE
+  output will no longer suffice, either.
+- The TLS state names used in firewall rules (``accept:hook
+  tls:<state>``, ``alert tls:<state>``) and in the
+  ``firewall.policies.app.tls`` config keys changed from completion
+  milestones to active phases (e.g. ``client_hello_done`` becomes
+  ``client_hello``, ``client_in_progress`` becomes ``client_started``).
+  A rule with an old state name fails to load and is **not enforced**,
+  and a config key that matches a renamed state is reported at load
+  and aborts init when ``engine.init-failure-fatal`` is set (a warning
+  otherwise). The certificate phase states (``client_cert``,
+  ``server_cert``) are entered when the hello completes, before any
+  certificate data exists: migrated certificate content rules must be
+  paired with a plain accept at the cert state (or a drop-based cert
+  check plus that accept). See
+  :doc:`firewall/tls-state-migration` for the old-to-new mapping.
+- The firewall's per-packet evaluation of app-layer states is now
+  bounded by the state the packet's parse progress reaches. This
+  applies to every app-layer protocol, not only the renamed TLS
+  states: a state above the packet's current progress can no longer
+  decide the packet (for example, a default policy configured at a
+  later state no longer drops a packet that stops at an earlier
+  state), and on a rule no-match the states between the last rule and
+  the packet's progress are now evaluated. Existing rulesets that
+  relied on a policy at a later state to drop packets in an earlier
+  state need to move that policy to the state the packet actually
+  reaches.
+- The string mode byte count of ``byte_test``, ``byte_jump`` and
+  ``byte_extract`` is now limited per base to 16 hex, 20 decimal and 23
+  octal characters, and ``byte_math`` without ``string`` now rejects a
+  literal ``bytes`` value above 4 at load time; such rules were previously
+  accepted but could never match. A count taken from a variable is
+  still only checked at match time.
+- A ClientHello that carries no SNI extension is decided at the
+  certificate state (the state the hello-completing record reaches)
+  instead of at the hello-completion milestone: it matches no
+  ``tls.sni`` rule (the buffer only exists once the message is fully
+  parsed) and, without an accept at the certificate state, falls on the
+  implicit default policy (drop:flow) - the same drop the base release
+  gave it at the milestone. A plain accept at the certificate state
+  (the remedy for migrated certificate rules) changes that: it also
+  decides the hello-completing record, so a SNI-less hello is accepted
+  by it. If your ruleset accepts SNI-less hellos, that is a relaxation
+  over the base behaviour - pair the certificate-state accept with an
+  explicit rule that catches the SNI-less case if you want to keep the
+  drop (the reference SNI example in :doc:`firewall/firewall-example`
+  keeps the drop by having no certificate-state accept).
+- With ``stream.reassembly.urgent.policy: oob`` the octet taken out of band is the one the
+  urgent pointer aims at, not the segment's last octet; for ``linux`` and ``old-linux``
+  host-os-policy also when it arrives in a later segment. See :ref:`tcp-urgent-handling`.
+- SMTP/MIME stored header values are bounded by ``header-value-depth``
+  (default 2000) and raise ``MIME_LONG_HEADER_VALUE`` past it; ``email.*``
+  logging and matching see at most that many bytes of a header value.
+  A value of 0 for ``header-value-depth`` will truncate all headers.
+- The SMTP/MIME parser stores at most 100 headers per message section;
+  further headers are dropped and ``MIME_MAX_HEADERS`` is raised once per
+  message.
+- The SMTP/MIME parser stores at most 1000 URLs per message and raises the
+  new ``MIME_MAX_URLS`` event for the URLs it drops.
+- The SMTP/MIME parser keeps at most 100 open multipart boundaries and 100
+  attachment names per message, raising ``MIME_MAX_BOUNDARIES`` or
+  ``MIME_MAX_ATTACHMENTS`` once per message when a body exceeds either.
 
 Logging Changes
 ~~~~~~~~~~~~~~~
+- The ssh eve record now carries the per-direction fields
+  ``ssh.client.error`` / ``ssh.client.state`` and
+  ``ssh.server.error`` / ``ssh.server.state`` (``invalid_banner`` or
+  ``invalid_record``, and the state the failure occurred in - the
+  state field is present only alongside the error) for flows that
+  hit an unrecoverable ssh parse error; a failed direction is
+  logged even when it parsed no banner. The object is logged at
+  the failing delivery, carrying the error and the state;
+  successful flows are logged at the next EOF-flush delivery.
+
 - The format of IKEv1 proposal attributes has been changed to handle
   duplicate attribute types. See :ref:`IKE logging changes
   <9.0-ike-logging-changes>`
@@ -52,6 +143,103 @@ Logging Changes
 - Ethertype values (``ether.ether_type``) are now logged matching the network order value.
   E.g., previously, ``ether_type`` values were logged in host order;  an ethertype value of ``0xfbb7``
   (network order) was logged as `47099`` (``0xb7fb``). This ethertype value will be logged as ``64439``.
+
+- Alert verdict key is changed from to ``reject-target`` to ``reject_target``
+
+- App-layer stats protocols names replace dash by underscore, meaning
+  ``stats.app_layer.*.ftp-data`` becomes ``stats.app_layer.*.ftp_data``,
+  and same for bittorrent_dht
+
+
+- MQTT user properties are now logged as a new object called ``user_properties``
+  as an array of key-value pairs like ``[{"key":"mykey", "value":"myvalue"}]``
+  under ``properties`` object, instead of as ``{key: value}`` pairs as a part
+  of the ``properties`` object itself.
+
+- The ``ts_progress``/``tc_progress`` values in alerts for the renamed
+  TLS firewall states now use the new phase names (e.g.
+  ``client_hello_done`` is now ``client_hello``). See
+  :doc:`firewall/tls-state-migration` for the old-to-new mapping.
+
+- NFS eve records are now logged in the flow direction, like SMB, HTTP and
+  DNS records: a record completed on a reply carries the client as
+  ``src_ip``/``src_port`` where 8.x logged the packet's addresses. Filters
+  that matched responses on ``src_port 2049`` need ``dest_port 2049`` now.
+
+Removals
+~~~~~~~~
+
+- The deprecated ``http-log`` output has been removed. Use ``eve-log``
+  with the ``http`` event type for HTTP logging.
+- flowbits ``toggle`` command has been deprecated.
+
+Keyword Changes
+~~~~~~~~~~~~~~~
+
+- HTTP2 keywords have now better progress defined, with the http2 transaction progress
+  being split per direction. This means that some rules should match sooner,
+  some rules will have less false negatives, and some rules will trigger once per transaction
+  instead of twice (one time for each direction)
+- Thresholding is restricted in firewall mode. The ``threshold`` and
+  ``detection_filter`` keywords are rejected in firewall rules, and
+  ``threshold.config`` entries (``threshold``, ``event_filter``, ``suppress``,
+  ``rate_filter``) may no longer name a firewall rule's signature id. Wildcard
+  ``threshold.config`` entries skip firewall rules. Threat Detection rules are
+  unaffected.
+
+- The SSH app-layer state hooks have been reworked and renamed:
+  the hooks are now ``request_banner``, ``request_kex`` and
+  ``request_session`` (and the ``response_`` equivalents); rules
+  using the old names fail to load. The completion state is never
+  reported, so ``ssh:request_complete`` and the
+  ``request-complete`` policy key match nothing for ssh except
+  disrupted flows (depth truncation or async reassembly) -
+  session-admit rules or policies no longer fire, review them
+  before upgrading. Failed key exchanges are reported through the
+  ``ssh.invalid_banner`` / ``ssh.invalid_record`` app-layer events
+  and the new ``error`` / ``state`` fields of the ssh eve record.
+  See :doc:`rules/ssh-keywords` for the full state and failure
+  semantics.
+
+- ``flowint`` addition and subtraction no longer wrap around; results
+  are capped at 4294967295 and floored at 0. See :ref:`flowint`.
+
+- Packet keywords such as ``dsize`` are no longer accepted in app-hook rules.
+
+- HTTP keywords that are only to server (like http.accept) no longer accept
+  an optional argument (they were never meant to).
+
+Default Changes
+~~~~~~~~~~~~~~~
+- ``dnp3`` has reduced the maximum number of open transactions from
+  500 down to 32, the maximum number of points per message from
+  unbounded to 16384, and the maximum number of objects per message
+  from unbounded to 2048. Configuration options, ``max-tx``,
+  ``max-points``, and ``max-objects`` have been added for users who
+  may need to change these defaults.
+- An absent configuration value for ``stream.reassembly.urgent.policy`` is now treated as ``oob`` instead of ``inline``.
+- An absent configuration value for ``stream.reassembly.urgent.oob-limit-policy`` is now treated as ``drop`` instead of ``inline``.
+- ``ldap`` has bound the maximum number of responses per transaction
+  to 1024 by default.
+- ``ldap`` now skips messages whose declared content exceeds
+  ``max-message-size`` (1048576 bytes by default, ``0`` disables the
+  limit) and raises ``ldap.message_too_large``, so such messages are not
+  parsed, logged or inspected. See :ref:`suricata-yaml-configure-ldap`.
+- ``http2`` default value for max-streams is now 256 (instead of 4096).
+- ``ftp`` keeps at most 16 preliminary (``1xx``) responses per transaction
+  by default, set with ``max-preliminary-responses``. Past the limit, the
+  ``ftp.too_many_preliminary_responses`` event is raised. See
+  :ref:`suricata-yaml-configure-ftp`.
+- A dataset with no memcap set now uses a memcap of 32 MiB, or the memory
+  in use after loading its file if that is larger, instead of no limit.
+  Once the memcap is reached, existing entries are removed to make room for
+  new values. See :ref:`the dataset memcap note <datasets_default_memcap>`.
+- ``http2`` now limits headers per transaction for each direction (1024 by default).
+- ``stream.reassembly.max-region-size`` (default 4 MiB) bounds the data stored behind a hole
+  in a stream, with any number of regions in use; in-order data does not count. IPS drops a
+  flow that reaches it by default. See :ref:`max-region-size <stream-reassembly-region-limit>`.
+- ``stream.reassembly.max-regions`` is capped at 256. ``0`` no longer means
+  unlimited; it and any larger value are clamped to 256 with a startup warning.
 
 Other Changes
 ~~~~~~~~~~~~~
@@ -62,12 +250,13 @@ Other Changes
   - tcp.seq
   - tcp.window
 
-- ``dnp3`` has reduced the maximum number of open transactions from
-  500 down to 32, the maximum number of points per message from
-  unbounded to 16384, and the maximum number of objects per message
-  from unbounded to 2048. Configuration options, ``max-tx``,
-  ``max-points``, and ``max-objects`` have been added for users who
-  may need to change these defaults.
+- ``dnp3`` now recovers from TCP gaps. A gap no longer ends DNP3 parsing
+  for the rest of the flow: the partial frame is dropped, open transactions
+  in that direction are closed, and the parser resynchronizes on the next
+  link-layer start bytes.
+- LDAP messages whose operation or top-level search filter uses an
+  indefinite-length encoding are now rejected, and LDAP parsing stops
+  for the rest of the flow.
 - Hyperscan caching (`detect.sgh-mpm-caching`), when enabled, prunes
   cache files that have not been used in the last 7 days by default.
   See :ref:`Hyperscan caching configuration
@@ -77,6 +266,49 @@ Other Changes
   really enforced and there will be no hassh computation
   even if rules try to use it.
 
+- Any inconsistent protocol enable/disable settings will issue a warning and would
+  favor ipproto specific settings over protocol's global enable/disable settings. e.g.
+  ``app-layer.protocols.sip.tcp.enabled`` would be read and preferred over
+  ``app-layer.protocols.sip.enabled``.
+
+- An invalid ``stream.reassembly`` setting, such as ``max-regions`` or
+  ``segment-prealloc``, now stops startup. Before, Suricata logged an error and
+  ran on with stream buffers outside the reassembly memcap.
+- A RST that closes an established session no longer ends inspection when the RST's
+  sender continues: its data resumes the session and raises
+  ``stream.suspected_rst_inject``.
+- `alert pkthdr` is now only available for decoder event rules. Previously it acted
+  like `alert ip`.
+- A FIN without ACK is rejected in the synchronized states, as endpoints drop it:
+  ``stream.fin_invalid_ack`` is raised and its payload is not reassembled. In IPS
+  mode ``stream.drop-invalid`` drops it.
+- When an app-layer parser enters its error state, a reassembly depth the protocol
+  raised above ``stream.reassembly.depth`` falls back to it.
+- The ``linux`` ``host-os-policy`` validates RSTs like Linux 3.6 and later do:
+  only a RST at exactly the next expected sequence number, or the one before it
+  after the sender's FIN, closes a session. Use ``old-linux`` for hosts running
+  an older kernel. See :ref:`host-os-policy`.
+- In IDS mode, a client ACK for a SYN/ACK that the ``stream.max-synack-queued``
+  queue evicted or refused completes the handshake with the server ISN taken from
+  the ACK, raising ``stream.3whs_right_seq_wrong_ack_evasion``. Inline mode rejects it.
+- With Landlock enabled, recent kernels also restrict TCP connect/bind and
+  connecting to external Unix sockets. Allow the needed ports, such as the
+  Redis output one, and sockets under ``security.landlock``. See
+  :ref:`landlock`.
+- Lua scripts used by the ``lua`` and ``luaxform`` rule keywords must now
+  be Lua source. Precompiled Lua bytecode (``luac`` output) is now rejected.
+
+Changes for Library Users and Plugin Developers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- The built-in library run-mode has been removed. If your application
+  is relying on this run-mode, it should implement its own application
+  specific run-mode. See the example, ``examples/lib/custom`` for an
+  example. For more details, see
+  https://redmine.openinfosecfoundation.org/issues/8259.
+- A probing parser registered with a pattern that needs more data must
+  return ``ALPROTO_UNKNOWN`` within its maximum depth, or set a minimum
+  depth, instead of ``ALPROTO_FAILED``. See :ref:`Protocol detection`.
 
 Upgrading to 8.0.1
 ------------------
@@ -249,7 +481,7 @@ Deprecations
 - The ``tls-log`` output is now deprecated and will be removed in Suricata 9.0.
 - The ``syslog`` output is now deprecated and will be removed in
   Suricata 9.0. Note that this is the standalone ``syslog`` output and
-  does affect the ``eve`` outputs ability to send to syslog.
+  does **not** affect the ``eve`` outputs ability to send to syslog.
 - The ``default`` option in ``app-layer.protocols.tls.encryption-handling`` is
   now deprecated and will be removed in Suricata 9.0. The ``track-only`` option
   should be used instead.

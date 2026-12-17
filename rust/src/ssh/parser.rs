@@ -64,10 +64,7 @@ impl MessageCode {
 
 #[inline]
 fn is_not_lineend(b: u8) -> bool {
-    if b == 10 || b == 13 {
-        return false;
-    }
-    return true;
+    return b != 10 && b != 13;
 }
 
 //may leave \r at the end to be removed
@@ -80,7 +77,8 @@ pub fn ssh_parse_line(i: &[u8]) -> IResult<&[u8], &[u8]> {
     terminated(
         take_while(is_not_lineend),
         alt((tag("\n"), tag("\r\n"), parser)),
-    ).parse(i)
+    )
+    .parse(i)
 }
 
 #[derive(PartialEq, Eq)]
@@ -164,7 +162,7 @@ pub struct SshPacketKeyExchange<'a> {
     pub reserved: u32,
 }
 
-const SSH_HASSH_STRING_DELIMITER_SLICE: [u8; 1] = [b';'];
+const SSH_HASSH_STRING_DELIMITER_SLICE: [u8; 1] = *b";";
 
 impl SshPacketKeyExchange<'_> {
     pub fn generate_hassh(
@@ -271,6 +269,30 @@ mod tests {
             }
             Err(err) => {
                 panic!("Result should not be an error: {:?}.", err);
+            }
+        }
+    }
+
+    /// The protover is 1+ non-dash bytes: nom 8's is_not requires at
+    /// least one byte, so an empty-protover banner (`SSH--<sw>`) is
+    /// rejected by the grammar, not published with an empty protover.
+    /// The parse continuation latch keys off the banner_published
+    /// marker (the publish event) rather than the protover field for
+    /// this reason as well.
+    #[test]
+    fn test_ssh_parse_banner_empty_protover() {
+        for buf in [b"SSH--" as &[u8], b"SSH--1.99-OpenSSH_fake"] {
+            match ssh_parse_banner(buf) {
+                Ok(_) => panic!("empty protover banner should be rejected: {:?}", buf),
+                Err(Err::Error(_)) => {
+                    // expected: the grammar rejects an empty protover
+                }
+                Err(Err::Failure(_)) => {
+                    panic!("unexpected failure: {:?}", buf);
+                }
+                Err(Err::Incomplete(_)) => {
+                    panic!("unexpected incomplete: {:?}", buf);
+                }
             }
         }
     }

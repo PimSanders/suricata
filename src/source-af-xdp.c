@@ -39,7 +39,6 @@
 #include "tm-queuehandlers.h"
 #include "tm-modules.h"
 #include "tm-threads.h"
-#include "tm-threads-common.h"
 #include "conf.h"
 #include "util-cpu.h"
 #include "util-datalink.h"
@@ -48,7 +47,6 @@
 #include "util-ebpf.h"
 #include "util-error.h"
 #include "util-privs.h"
-#include "util-optimize.h"
 #include "util-checksum.h"
 #include "util-ioctl.h"
 #include "util-host-info.h"
@@ -423,7 +421,7 @@ static TmEcode ConfigureBusyPolling(AFXDPThreadVars *ptv)
 
 static void AFXDPSwitchState(AFXDPThreadVars *ptv, int state)
 {
-    ptv->afxdp_state = state;
+    ptv->afxdp_state = (uint8_t)state;
 }
 
 static TmEcode OpenXSKSocket(AFXDPThreadVars *ptv)
@@ -440,6 +438,7 @@ static TmEcode OpenXSKSocket(AFXDPThreadVars *ptv)
     if ((ret = xsk_socket__create(&ptv->xsk.xsk, ptv->livedev->dev, ptv->xsk.queue.queue_num,
                  ptv->umem.umem, &ptv->xsk.rx, &ptv->xsk.tx, &ptv->xsk.cfg))) {
         SCLogError("Failed to create socket: %s", strerror(-ret));
+        SCMutexUnlock(&xsk_protect.queue_protect);
         SCReturnInt(TM_ECODE_FAILED);
     }
     SCLogDebug("bind to %s on queue %u", ptv->iface, ptv->xsk.queue.queue_num);
@@ -790,7 +789,7 @@ static TmEcode ReceiveAFXDPLoop(ThreadVars *tv, void *data, void *slot)
 
             PKT_SET_SRC(p, PKT_SRC_WIRE);
             p->datalink = LINKTYPE_ETHERNET;
-            p->livedev = ptv->livedev;
+            p->livedev_id = ptv->livedev->id;
             p->ReleasePacket = AFXDPReleasePacket;
             p->flags |= PKT_IGNORE_CHECKSUM;
 

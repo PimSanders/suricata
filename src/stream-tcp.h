@@ -44,10 +44,9 @@
 
 enum TcpStreamUrgentHandling {
     TCP_STREAM_URGENT_INLINE, /**< treat as inline data */
-#define TCP_STREAM_URGENT_DEFAULT TCP_STREAM_URGENT_INLINE
-    TCP_STREAM_URGENT_DROP, /**< drop TCP packet with URG flag */
-    TCP_STREAM_URGENT_OOB,  /**< treat 1 byte of URG data as OOB */
-    TCP_STREAM_URGENT_GAP,  /**< treat 1 byte of URG data as GAP */
+    TCP_STREAM_URGENT_DROP,   /**< drop TCP packet with URG flag */
+    TCP_STREAM_URGENT_OOB,    /**< treat 1 byte of URG data as OOB */
+    TCP_STREAM_URGENT_GAP,    /**< treat 1 byte of URG data as GAP */
 };
 
 /*global flow data*/
@@ -112,13 +111,15 @@ typedef struct StreamTcpThread_ {
     StatsCounterId counter_tcp_wrong_thread;
     /** ack for unseen data */
     StatsCounterId counter_tcp_ack_unseen_data;
+    /** asymmetric sessions */
+    StatsCounterId counter_tcp_asymmetric_sessions;
 
     /** tcp reassembly thread data */
     TcpReassemblyThreadCtx *ra_ctx;
 } StreamTcpThread;
 
 extern TcpStreamCnf stream_config;
-void StreamTcpInitConfig(bool);
+int StreamTcpInitConfig(bool);
 void StreamTcpFreeConfig(bool);
 void StreamTcpRegisterTests (void);
 
@@ -139,6 +140,7 @@ int StreamTcpSegmentForSession(
         const Packet *p, uint8_t flag, StreamSegmentCallback CallbackFunc, void *data);
 void StreamTcpReassembleConfigEnableOverlapCheck(void);
 void TcpSessionSetReassemblyDepth(TcpSession *ssn, uint32_t size);
+void TcpSessionResetReassemblyDepth(TcpSession *ssn);
 
 typedef int (*StreamReassembleRawFunc)(
         void *data, const uint8_t *input, const uint32_t input_len, const uint64_t offset);

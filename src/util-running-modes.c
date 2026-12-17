@@ -26,7 +26,6 @@
 #include "app-layer-parser.h"
 #include "detect-engine.h"
 #include "detect-parse.h"
-#include "util-unittest.h"
 #include "util-debug.h"
 #include "conf-yaml-loader.h"
 #include "util-running-modes.h"
@@ -71,13 +70,8 @@ int ListRuleProtocols(const char *conf_filename)
 
 static bool IsBuiltIn(const char *n)
 {
-    if (strcmp(n, "request_started") == 0 || strcmp(n, "response_started") == 0) {
-        return true;
-    }
-    if (strcmp(n, "request_complete") == 0 || strcmp(n, "response_complete") == 0) {
-        return true;
-    }
-    return false;
+    return strcmp(n, "request_started") == 0 || strcmp(n, "response_started") == 0 ||
+           strcmp(n, "request_complete") == 0 || strcmp(n, "response_complete") == 0;
 }
 
 int ListAppLayerHooks(const char *conf_filename)
@@ -97,35 +91,55 @@ int ListAppLayerHooks(const char *conf_filename)
         if (alprotos[a] != 1)
             continue;
 
-        const char *alproto_name = AppProtoToString(a);
-        if (strcmp(alproto_name, "http") == 0)
-            alproto_name = "http1";
-        SCLogDebug("alproto %u/%s", a, alproto_name);
-
-        const int max_progress_ts =
-                AppLayerParserGetStateProgressCompletionStatus(a, STREAM_TOSERVER);
-        const int max_progress_tc =
-                AppLayerParserGetStateProgressCompletionStatus(a, STREAM_TOCLIENT);
-
-        printf("%s:%s\n", alproto_name, "request_started");
-        for (int p = 0; p <= max_progress_ts; p++) {
-            const char *name = AppLayerParserGetStateNameById(
-                    IPPROTO_TCP /* TODO no ipproto */, a, p, STREAM_TOSERVER);
-            if (name != NULL && !IsBuiltIn(name)) {
-                printf("%s:%s\n", alproto_name, name);
+        if (AppLayerParserSupportsSubStates(a)) {
+            const uint8_t max_sub_state = AppLayerParserGetMaxSubState(a);
+            for (uint8_t sub_state = 1; sub_state <= max_sub_state; sub_state++) {
+                const char *sub_state_name = AppLayerParserGetSubStateName(a, sub_state);
+                const uint8_t max_progress = AppLayerParserGetSubStateCompletion(a, sub_state);
+                for (uint8_t state = 0; state <= max_progress; state++) {
+                    const char *name = AppLayerParserGetSubStateProgressName(
+                            a, sub_state, state, STREAM_TOSERVER);
+                    if (name != NULL) {
+                        printf("%s:%s:%s\n", AppProtoToString(a), sub_state_name, name);
+                    }
+                }
+                for (uint8_t state = 0; state <= max_progress; state++) {
+                    const char *name = AppLayerParserGetSubStateProgressName(
+                            a, sub_state, state, STREAM_TOCLIENT);
+                    if (name != NULL) {
+                        printf("%s:%s:%s\n", AppProtoToString(a), sub_state_name, name);
+                    }
+                }
             }
-        }
-        printf("%s:%s\n", alproto_name, "request_complete");
+        } else {
+            const char *alproto_name = AppProtoToStringRaw(a);
+            SCLogDebug("alproto %u/%s", a, alproto_name);
 
-        printf("%s:%s\n", alproto_name, "response_started");
-        for (int p = 0; p <= max_progress_tc; p++) {
-            const char *name = AppLayerParserGetStateNameById(
-                    IPPROTO_TCP /* TODO no ipproto */, a, p, STREAM_TOCLIENT);
-            if (name != NULL && !IsBuiltIn(name)) {
-                printf("%s:%s\n", alproto_name, name);
+            const int max_progress_ts =
+                    AppLayerParserGetStateProgressCompletionStatus(a, STREAM_TOSERVER);
+            const int max_progress_tc =
+                    AppLayerParserGetStateProgressCompletionStatus(a, STREAM_TOCLIENT);
+
+            printf("%s:%s\n", alproto_name, "request_started");
+            for (int p = 0; p <= max_progress_ts; p++) {
+                const char *name = AppLayerParserGetStateNameById(
+                        IPPROTO_TCP /* TODO no ipproto */, a, p, STREAM_TOSERVER);
+                if (name != NULL && !IsBuiltIn(name)) {
+                    printf("%s:%s\n", alproto_name, name);
+                }
             }
+            printf("%s:%s\n", alproto_name, "request_complete");
+
+            printf("%s:%s\n", alproto_name, "response_started");
+            for (int p = 0; p <= max_progress_tc; p++) {
+                const char *name = AppLayerParserGetStateNameById(
+                        IPPROTO_TCP /* TODO no ipproto */, a, p, STREAM_TOCLIENT);
+                if (name != NULL && !IsBuiltIn(name)) {
+                    printf("%s:%s\n", alproto_name, name);
+                }
+            }
+            printf("%s:%s\n", alproto_name, "response_complete");
         }
-        printf("%s:%s\n", alproto_name, "response_complete");
     }
     return TM_ECODE_DONE;
 }
@@ -147,9 +161,7 @@ int ListAppLayerFrames(const char *conf_filename)
         if (alprotos[a] != 1)
             continue;
 
-        const char *alproto_name = AppProtoToString(a);
-        if (strcmp(alproto_name, "http") == 0)
-            alproto_name = "http1";
+        const char *alproto_name = AppProtoToStringRaw(a);
         SCLogDebug("alproto %u/%s", a, alproto_name);
 
         bool tcp_stream_once = false;

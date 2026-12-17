@@ -45,7 +45,6 @@
 #include "util-debug.h"
 #include "util-enum.h"
 #include "util-profiling.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 #include "stream-tcp-util.h"
 
@@ -128,8 +127,8 @@ end:
         SCLogDebug("DETECT_ENGINE_INSPECT_SIG_MATCH");
         return DETECT_ENGINE_INSPECT_SIG_MATCH;
     } else {
-        if (AppLayerParserGetStateProgress(f->proto, alproto, tx, flags) ==
-                AppLayerParserGetStateProgressCompletionStatus(alproto, flags)) {
+        const uint8_t tx_end_state = AppLayerParserGetTxEndState(f->proto, alproto, tx, flags);
+        if (AppLayerParserGetStateProgress(f->proto, alproto, tx, flags) == tx_end_state) {
             SCLogDebug("DETECT_ENGINE_INSPECT_SIG_CANT_MATCH");
             return DETECT_ENGINE_INSPECT_SIG_CANT_MATCH;
         } else {
@@ -140,7 +139,7 @@ end:
 }
 
 // TODO dedup with detect-parse.c
-static SignatureHook SetAppHook(const AppProto alproto, int progress)
+static SignatureHook SetAppHook(const AppProto alproto, uint8_t progress)
 {
     SignatureHook h = {
         .type = SIGNATURE_HOOK_TYPE_APP,
@@ -175,7 +174,7 @@ static int DetectAppLayerStateSetup(DetectEngineCtx *de_ctx, Signature *s, const
                 IPPROTO_TCP /* TODO */, s->alproto, h, STREAM_TOSERVER);
         if (progress_ts >= 0) {
             s->flags |= SIG_FLAG_TOSERVER;
-            s->init_data->hook = SetAppHook(s->alproto, progress_ts);
+            s->init_data->hook = SetAppHook(s->alproto, (uint8_t)progress_ts);
         } else {
             const int progress_tc = AppLayerParserGetStateIdByName(
                     IPPROTO_TCP /* TODO */, s->alproto, h, STREAM_TOCLIENT);
@@ -183,13 +182,14 @@ static int DetectAppLayerStateSetup(DetectEngineCtx *de_ctx, Signature *s, const
                 return -1;
             }
             s->flags |= SIG_FLAG_TOCLIENT;
-            s->init_data->hook = SetAppHook(s->alproto, progress_tc);
+            s->init_data->hook = SetAppHook(s->alproto, (uint8_t)progress_tc);
         }
         SCLogDebug("hook %u", s->init_data->hook.t.app.app_progress);
         return 0;
     }
 
     int progress = 0;
+    uint8_t dir_flag = STREAM_TOSERVER;
     const char *h = arg;
     const int progress_ts =
             AppLayerParserGetStateIdByName(IPPROTO_TCP /* TODO */, s->alproto, h, STREAM_TOSERVER);
@@ -204,8 +204,24 @@ static int DetectAppLayerStateSetup(DetectEngineCtx *de_ctx, Signature *s, const
         }
         s->flags |= SIG_FLAG_TOCLIENT;
         progress = progress_tc;
+        dir_flag = STREAM_TOCLIENT;
     }
 
+    const uint8_t direction = dir_flag;
+    const uint8_t end_state = AppLayerParserGetStateProgressCompletionStatus(s->alproto, direction);
+
+    /* the tx progress can never exceed the completion state */
+    if (mode > 0 && progress >= end_state) {
+        SCLogError("app-layer-state: state '%s' is not below the completion state for mode '>'", h);
+        return -1;
+    }
+    /* the progress can never be below the starting state */
+    if (mode < 0 && progress == 0) {
+        SCLogError("app-layer-state: state '%s' is the starting state, it can never match for "
+                   "mode '<'",
+                h);
+        return -1;
+    }
     DetectAppLayerStateData *data = SCCalloc(1, sizeof(*data));
     if (data == NULL)
         return -1;

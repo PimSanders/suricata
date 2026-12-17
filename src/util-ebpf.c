@@ -1,4 +1,4 @@
-/* Copyright (C) 2018-2021 Open Information Security Foundation
+/* Copyright (C) 2018-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -44,6 +44,7 @@
 #include "util-affinity.h"
 #include "util-cpu.h"
 #include "util-device-private.h"
+#include "util-host-info.h"
 
 #include "device-storage.h"
 #include "flow-storage.h"
@@ -54,14 +55,11 @@
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 #include <net/if.h>
-#include "autoconf.h"
 
 #define BPF_MAP_MAX_COUNT 16
 
-#define BYPASSED_FLOW_TIMEOUT   60
-
-static LiveDevStorageId g_livedev_storage_id = { .id = -1 };
-static FlowStorageId g_flow_storage_id = { .id = -1 };
+static SCLiveDevStorageId g_livedev_storage_id = { .id = -1 };
+static SCFlowStorageId g_flow_storage_id = { .id = -1 };
 
 struct bpf_map_item {
     char iface[IFNAMSIZ];
@@ -134,7 +132,7 @@ static struct bpf_maps_info *EBPFGetBpfMap(const char *iface)
     LiveDevice *livedev = LiveGetDevice(iface);
     if (livedev == NULL)
         return NULL;
-    void *data = LiveDevGetStorageById(livedev, g_livedev_storage_id);
+    void *data = SCLiveDevGetStorageById(livedev, g_livedev_storage_id);
 
     return (struct bpf_maps_info *)data;
 }
@@ -168,6 +166,125 @@ int EBPFGetMapFDByName(const char *iface, const char *name)
     return -1;
 }
 
+static bool EBPFMapIsPerCPU(uint32_t map_type)
+{
+    switch (map_type) {
+        case BPF_MAP_TYPE_PERCPU_HASH:
+        case BPF_MAP_TYPE_LRU_PERCPU_HASH:
+        case BPF_MAP_TYPE_PERCPU_ARRAY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/**
+ * \brief Get the key size Suricata uses for a flow table
+ *
+ * \retval key size, or 0 if name is not flow_table_v4 or flow_table_v6
+ */
+static uint32_t EBPFFlowTableKeySize(const char *name)
+{
+    if (strcmp(name, "flow_table_v4") == 0) {
+        return sizeof(struct flowv4_keys);
+    }
+    if (strcmp(name, "flow_table_v6") == 0) {
+        return sizeof(struct flowv6_keys);
+    }
+    return 0;
+}
+
+/**
+ * \brief Convert a libbpf_num_possible_cpus() result to a buffer size
+ *
+ * When the count can't be read, use 1: a map that is not per-CPU still
+ * fits, and EBPFCheckFlowTable() refuses a per-CPU map.
+ */
+static uint16_t EBPFPossibleCPUsToCount(int possible_cpus)
+{
+    if (possible_cpus <= 0) {
+        return 1;
+    }
+    if (possible_cpus > UINT16_MAX) {
+        return UINT16_MAX;
+    }
+    return (uint16_t)possible_cpus;
+}
+
+/**
+ * \brief Get the number of values a per-CPU map lookup returns
+ *
+ * \retval number of possible CPUs, or 1 if it can't be read
+ */
+uint16_t EBPFGetPossibleCPUs(void)
+{
+    return EBPFPossibleCPUsToCount(libbpf_num_possible_cpus());
+}
+
+/**
+ * \brief Check that a flow table matches the keys and values Suricata uses
+ *
+ * Flow table lookups and updates use a buffer of cpus_count values. The
+ * kernel copies one value per possible CPU for a per-CPU map and one
+ * value for any other map type.
+ *
+ * \param name flow_table_v4 or flow_table_v6
+ * \param possible_cpus result of libbpf_num_possible_cpus()
+ * \param cpus_count number of values in the buffers
+ * \retval true if the map can be used
+ */
+static bool EBPFCheckFlowTable(const char *iface, const char *name, uint32_t map_type,
+        uint32_t key_size, uint32_t value_size, int possible_cpus, unsigned int cpus_count)
+{
+    uint32_t expected_key_size = EBPFFlowTableKeySize(name);
+    if (key_size != expected_key_size) {
+        SCLogError("%s: map '%s' has %u byte keys, expected %u", iface, name, key_size,
+                expected_key_size);
+        return false;
+    }
+    if (value_size != sizeof(struct pair)) {
+        SCLogError("%s: map '%s' has %u byte values, expected %u", iface, name, value_size,
+                (uint32_t)sizeof(struct pair));
+        return false;
+    }
+    if (!EBPFMapIsPerCPU(map_type)) {
+        if (cpus_count < 1) {
+            SCLogError("%s: map '%s' needs room for 1 value but Suricata has room for %u", iface,
+                    name, cpus_count);
+            return false;
+        }
+        return true;
+    }
+    if (possible_cpus <= 0) {
+        SCLogError(
+                "%s: unable to get the number of possible CPUs for per-CPU map '%s'", iface, name);
+        return false;
+    }
+    if (cpus_count < (unsigned int)possible_cpus) {
+        SCLogError("%s: per-CPU map '%s' needs room for %d CPUs but Suricata has room for %u; "
+                   "set use-percpu-hash to yes or rebuild the eBPF file with "
+                   "USE_PERCPU_HASH set to 0",
+                iface, name, possible_cpus, cpus_count);
+        return false;
+    }
+    return true;
+}
+
+static bool EBPFCheckPinnedFlowTable(
+        const char *iface, const char *name, int fd, const struct ebpf_timeout_config *config)
+{
+    struct bpf_map_info info;
+    __u32 info_len = (__u32)sizeof(info);
+
+    memset(&info, 0, sizeof(info));
+    if (bpf_obj_get_info_by_fd(fd, &info, &info_len) != 0) {
+        SCLogError("%s: unable to get info for pinned map '%s': %s", iface, name, strerror(errno));
+        return false;
+    }
+    return EBPFCheckFlowTable(iface, name, info.type, info.key_size, info.value_size,
+            libbpf_num_possible_cpus(), config->cpus_count);
+}
+
 static int EBPFLoadPinnedMapsFile(LiveDevice *livedev, const char *file)
 {
     char pinnedpath[1024];
@@ -179,7 +296,12 @@ static int EBPFLoadPinnedMapsFile(LiveDevice *livedev, const char *file)
     return bpf_obj_get(pinnedpath);
 }
 
-static int EBPFLoadPinnedMaps(LiveDevice *livedev, struct ebpf_timeout_config *config)
+/**
+ * \param stale_pins set to true if the pinned flow tables can't be used and
+ *        should be replaced by the maps of the eBPF file
+ */
+static int EBPFLoadPinnedMaps(
+        LiveDevice *livedev, struct ebpf_timeout_config *config, bool *stale_pins)
 {
     int fd_v4 = -1, fd_v6 = -1;
 
@@ -204,6 +326,19 @@ static int EBPFLoadPinnedMaps(LiveDevice *livedev, struct ebpf_timeout_config *c
         if (fd_v6 < 0) {
             SCLogWarning("Found a flow_table_v4 map but no flow_table_v6 map");
             return fd_v6;
+        }
+
+        /* Bypass reads the flow tables into cpus_count sized buffers */
+        if (config->flags & EBPF_BYPASS) {
+            if (!EBPFCheckPinnedFlowTable(livedev->dev, "flow_table_v4", fd_v4, config) ||
+                    !EBPFCheckPinnedFlowTable(livedev->dev, "flow_table_v6", fd_v6, config)) {
+                SCLogWarning(
+                        "%s: replacing pinned maps with the maps of the eBPF file", livedev->dev);
+                *stale_pins = true;
+                close(fd_v4);
+                close(fd_v6);
+                return -1;
+            }
         }
     }
 
@@ -268,7 +403,7 @@ static int EBPFLoadPinnedMaps(LiveDevice *livedev, struct ebpf_timeout_config *c
     }
 
     /* Attach the bpf_maps_info to the LiveDevice via the device storage */
-    LiveDevSetStorageById(livedev, g_livedev_storage_id, bpf_map_data);
+    SCLiveDevSetStorageById(livedev, g_livedev_storage_id, bpf_map_data);
     /* Declare that device will use bypass stats */
     LiveDevUseBypass(livedev);
 
@@ -310,9 +445,10 @@ int EBPFLoadFile(const char *iface, const char *path, const char * section,
     if (livedev == NULL)
         return -1;
 
+    bool stale_pins = false;
     if (config->flags & EBPF_XDP_CODE && config->flags & EBPF_PINNED_MAPS) {
         /* We try to get our flow table maps and if we have them we can simply return */
-        if (EBPFLoadPinnedMaps(livedev, config) == 0) {
+        if (EBPFLoadPinnedMaps(livedev, config, &stale_pins) == 0) {
             SCLogInfo("Loaded pinned maps, will use already loaded eBPF filter");
             return 1;
         }
@@ -323,12 +459,15 @@ int EBPFLoadFile(const char *iface, const char *path, const char * section,
         return -1;
     }
 
-    /* Sending the eBPF code to the kernel requires a large amount of
-     * locked memory so we set it to unlimited to avoid a ENOPERM error */
-    struct rlimit r = {RLIM_INFINITY, RLIM_INFINITY};
-    if (setrlimit(RLIMIT_MEMLOCK, &r) != 0) {
-        SCLogError("Unable to lock memory: %s (%d)", strerror(errno), errno);
-        return -1;
+    /* Since kernel 5.11 BPF map memory is memcg-accounted and no longer
+     * charged against RLIMIT_MEMLOCK (https://lwn.net/Articles/829307/), so
+     * raising the limit is only needed on older kernels. Raising it requires CAP_SYS_RESOURCE */
+    if (!SCKernelVersionIsAtLeast(5, 11)) {
+        struct rlimit r = { RLIM_INFINITY, RLIM_INFINITY };
+        if (setrlimit(RLIMIT_MEMLOCK, &r) != 0) {
+            SCLogError("Unable to lock memory: %s (%d)", strerror(errno), errno);
+            return -1;
+        }
     }
 
     /* Open the eBPF file and parse it */
@@ -413,6 +552,14 @@ int EBPFLoadFile(const char *iface, const char *path, const char * section,
             SCLogError("Too many BPF maps in eBPF files");
             break;
         }
+        /* Bypass reads the flow tables into cpus_count sized buffers */
+        if ((config->flags & EBPF_BYPASS) && EBPFFlowTableKeySize(bpf_map__name(map)) != 0) {
+            if (!EBPFCheckFlowTable(iface, bpf_map__name(map), bpf_map__type(map),
+                        bpf_map__key_size(map), bpf_map__value_size(map),
+                        libbpf_num_possible_cpus(), config->cpus_count)) {
+                FatalError("%s: unable to use the flow tables in '%s'", iface, path);
+            }
+        }
         SCLogDebug("Got a map '%s' with fd '%d'", bpf_map__name(map), bpf_map__fd(map));
         bpf_map_data->array[bpf_map_data->last].fd = bpf_map__fd(map);
         bpf_map_data->array[bpf_map_data->last].name = SCStrdup(bpf_map__name(map));
@@ -430,6 +577,10 @@ int EBPFLoadFile(const char *iface, const char *path, const char * section,
             char buf[1024];
             snprintf(buf, sizeof(buf), "/sys/fs/bpf/suricata-%s-%s", iface,
                     bpf_map_data->array[bpf_map_data->last].name);
+            /* Pinned maps from an older eBPF file would block the new pin */
+            if (stale_pins && unlink(buf) != 0 && errno != ENOENT) {
+                SCLogWarning("Unable to remove %s: %s", buf, strerror(errno));
+            }
             int ret = bpf_obj_pin(bpf_map_data->array[bpf_map_data->last].fd, buf);
             if (ret != 0) {
                 SCLogWarning("Can not pin: %s", strerror(errno));
@@ -445,7 +596,7 @@ int EBPFLoadFile(const char *iface, const char *path, const char * section,
     }
 
     /* Attach the bpf_maps_info to the LiveDevice via the device storage */
-    LiveDevSetStorageById(livedev, g_livedev_storage_id, bpf_map_data);
+    SCLiveDevSetStorageById(livedev, g_livedev_storage_id, bpf_map_data);
     LiveDevUseBypass(livedev);
 
     /* Finally we get the file descriptor for our eBPF program. We will use
@@ -515,17 +666,17 @@ static bool EBPFCreateFlowForKey(struct flows_stats *flowstats, LiveDevice *dev,
      * serve them if we already have something from server to client. We need
      * these numbers as we will use it to see if we have new traffic coming
      * on the flow */
-    FlowBypassInfo *fc = FlowGetStorageById(f, GetFlowBypassInfoID());
+    FlowBypassInfo *fc = SCFlowGetStorageById(f, GetFlowBypassInfoID());
     if (fc == NULL) {
         fc = SCCalloc(sizeof(FlowBypassInfo), 1);
         if (fc) {
             FlowUpdateState(f, FLOW_STATE_CAPTURE_BYPASSED);
-            FlowSetStorageById(f, GetFlowBypassInfoID(), fc);
+            SCFlowSetStorageById(f, GetFlowBypassInfoID(), fc);
             fc->BypassUpdate = EBPFBypassUpdate;
             fc->BypassFree = EBPFBypassFree;
             fc->todstpktcnt = pkts_cnt;
             fc->todstbytecnt = bytes_cnt;
-            f->livedev = dev;
+            f->livedev_id = dev->id;
             EBPFBypassData *eb = SCCalloc(1, sizeof(EBPFBypassData));
             if (eb == NULL) {
                 SCFree(fc);
@@ -571,7 +722,7 @@ static bool EBPFCreateFlowForKey(struct flows_stats *flowstats, LiveDevice *dev,
         memcpy(mkey, key, skey);
         eb->key[1] = mkey;
     }
-    f->livedev = dev;
+    f->livedev_id = dev->id;
     FLOWLOCK_UNLOCK(f);
     return false;
 }
@@ -647,7 +798,7 @@ bool EBPFBypassUpdate(Flow *f, void *data, time_t tsec)
     if (eb == NULL) {
         return false;
     }
-    FlowBypassInfo *fc = FlowGetStorageById(f, GetFlowBypassInfoID());
+    FlowBypassInfo *fc = SCFlowGetStorageById(f, GetFlowBypassInfoID());
     if (fc == NULL) {
         return false;
     }
@@ -748,8 +899,13 @@ static int EBPFForEachFlowV4Table(ThreadVars *th_v, LiveDevice *dev, const char 
         flow_key.dst.addr_data32[2] = 0;
         flow_key.dst.addr_data32[3] = 0;
         flow_key.vlan_id[0] = next_key.vlan0;
-        flow_key.vlan_id[1] = next_key.vlan1;
-        flow_key.vlan_id[2] = next_key.vlan2;
+        if (next_key.vlan1 & 0x8000) {
+            flow_key.tunnel_id = next_key.vlan1 & 0x7FFF;
+            flow_key.vlan_id[1] = 0;
+        } else {
+            flow_key.vlan_id[1] = next_key.vlan1;
+            flow_key.tunnel_id = 0;
+        }
         if (next_key.ip_proto == 1) {
             flow_key.proto = IPPROTO_TCP;
         } else {
@@ -868,7 +1024,13 @@ static int EBPFForEachFlowV6Table(ThreadVars *th_v,
         }
         flow_key.vlan_id[0] = next_key.vlan0;
         flow_key.vlan_id[1] = next_key.vlan1;
-        flow_key.vlan_id[2] = next_key.vlan2;
+        if (next_key.vlan1 & 0x8000) {
+            flow_key.tunnel_id = next_key.vlan1 & 0x7FFF;
+            flow_key.vlan_id[1] = 0;
+        } else {
+            flow_key.vlan_id[1] = next_key.vlan1;
+            flow_key.tunnel_id = 0;
+        }
         if (next_key.ip_proto == 1) {
             flow_key.proto = IPPROTO_TCP;
         } else {
@@ -919,8 +1081,8 @@ int EBPFCheckBypassedFlowCreate(ThreadVars *th_v, struct timespec *curtime, void
 
 void EBPFRegisterExtension(void)
 {
-    g_livedev_storage_id = LiveDevStorageRegister("bpfmap", sizeof(void *), NULL, BpfMapsInfoFree);
-    g_flow_storage_id = FlowStorageRegister("bypassedlist", sizeof(void *), NULL, BypassedListFree);
+    g_livedev_storage_id = SCLiveDevStorageRegister("bpfmap", BpfMapsInfoFree);
+    g_flow_storage_id = SCFlowStorageRegister("bypassedlist", BypassedListFree);
 }
 
 
@@ -1039,20 +1201,20 @@ int EBPFSetPeerIface(const char *iface, const char *out_iface)
 
 int EBPFUpdateFlow(Flow *f, Packet *p, void *data)
 {
-    BypassedIfaceList *ifl = (BypassedIfaceList *)FlowGetStorageById(f, g_flow_storage_id);
+    BypassedIfaceList *ifl = (BypassedIfaceList *)SCFlowGetStorageById(f, g_flow_storage_id);
     if (ifl == NULL) {
         ifl = SCCalloc(1, sizeof(*ifl));
         if (ifl == NULL) {
             return 0;
         }
-        ifl->dev = p->livedev;
-        FlowSetStorageById(f, g_flow_storage_id, ifl);
+        ifl->dev = LiveDeviceGetById(p->livedev_id);
+        SCFlowSetStorageById(f, g_flow_storage_id, ifl);
         return 1;
     }
     /* Look for packet iface in the list */
     BypassedIfaceList *ldev = ifl;
     while (ldev) {
-        if (p->livedev == ldev->dev) {
+        if (p->livedev_id == LiveDeviceGetId(ldev->dev)) {
             return 1;
         }
         ldev = ldev->next;
@@ -1065,12 +1227,110 @@ int EBPFUpdateFlow(Flow *f, Packet *p, void *data)
     if (nifl == NULL) {
         return 0;
     }
-    nifl->dev = p->livedev;
+    nifl->dev = LiveDeviceGetById(p->livedev_id);
     nifl->next = ifl;
-    FlowSetStorageById(f, g_flow_storage_id, nifl);
+    SCFlowSetStorageById(f, g_flow_storage_id, nifl);
     return 1;
 }
 
 #endif /* HAVE_PACKET_XDP */
+
+#ifdef UNITTESTS
+#include "util-unittest.h"
+
+static const uint32_t percpu_map_types[] = {
+    BPF_MAP_TYPE_PERCPU_HASH,
+    BPF_MAP_TYPE_LRU_PERCPU_HASH,
+    BPF_MAP_TYPE_PERCPU_ARRAY,
+};
+
+static const uint32_t shared_map_types[] = {
+    BPF_MAP_TYPE_HASH,
+    BPF_MAP_TYPE_LRU_HASH,
+    BPF_MAP_TYPE_ARRAY,
+};
+
+/** \test buffer sizes accepted for per-CPU and shared flow tables */
+static int EBPFCheckFlowTableTest01(void)
+{
+    static const struct {
+        int possible_cpus;
+        unsigned int cpus_count;
+        bool percpu_ok;
+        bool shared_ok;
+    } cases[] = {
+        { 16, 16, true, true },
+        { 16, 17, true, true },
+        { 16, 15, false, true },
+        /* use-percpu-hash: no */
+        { 16, 1, false, true },
+        { 16, 0, false, false },
+        /* one possible CPU */
+        { 1, 1, true, true },
+        { 1, 0, false, false },
+        /* number of possible CPUs unknown */
+        { -ENOENT, 16, false, true },
+        { 0, 16, false, true },
+        { 0, 0, false, false },
+    };
+    const uint32_t k = sizeof(struct flowv4_keys);
+    const uint32_t v = sizeof(struct pair);
+
+    for (size_t c = 0; c < ARRAY_SIZE(cases); c++) {
+        for (size_t i = 0; i < ARRAY_SIZE(percpu_map_types); i++) {
+            bool ok = EBPFCheckFlowTable("test", "flow_table_v4", percpu_map_types[i], k, v,
+                    cases[c].possible_cpus, cases[c].cpus_count);
+            FAIL_IF(ok != cases[c].percpu_ok);
+        }
+        for (size_t i = 0; i < ARRAY_SIZE(shared_map_types); i++) {
+            bool ok = EBPFCheckFlowTable("test", "flow_table_v4", shared_map_types[i], k, v,
+                    cases[c].possible_cpus, cases[c].cpus_count);
+            FAIL_IF(ok != cases[c].shared_ok);
+        }
+    }
+    PASS;
+}
+
+/** \test EBPFCheckFlowTable checks key and value sizes */
+static int EBPFCheckFlowTableTest02(void)
+{
+    const uint32_t k4 = sizeof(struct flowv4_keys);
+    const uint32_t k6 = sizeof(struct flowv6_keys);
+    const uint32_t v = sizeof(struct pair);
+    const uint32_t t = BPF_MAP_TYPE_HASH;
+
+    FAIL_IF(k4 == k6);
+    FAIL_IF(!EBPFCheckFlowTable("test", "flow_table_v4", t, k4, v, 1, 1));
+    FAIL_IF(!EBPFCheckFlowTable("test", "flow_table_v6", t, k6, v, 1, 1));
+    FAIL_IF(EBPFCheckFlowTable("test", "flow_table_v4", t, k6, v, 1, 1));
+    FAIL_IF(EBPFCheckFlowTable("test", "flow_table_v6", t, k4, v, 1, 1));
+    FAIL_IF(EBPFCheckFlowTable("test", "flow_table_v4", t, k4 - 1, v, 1, 1));
+    FAIL_IF(EBPFCheckFlowTable("test", "flow_table_v4", t, k4 + 1, v, 1, 1));
+    FAIL_IF(EBPFCheckFlowTable("test", "flow_table_v4", t, k4, v - 8, 1, 1));
+    FAIL_IF(EBPFCheckFlowTable("test", "flow_table_v4", t, k4, v + 8, 1, 1));
+    FAIL_IF(EBPFCheckFlowTable("test", "flow_table_v6", t, k6, v + 8, 1, 1));
+    FAIL_IF(EBPFCheckFlowTable("test", "flow_table_v4", t, k4, 0, 1, 1));
+    PASS;
+}
+
+/** \test unreadable and out of range possible CPU counts */
+static int EBPFPossibleCPUsToCountTest01(void)
+{
+    FAIL_IF(EBPFPossibleCPUsToCount(-ENOENT) != 1);
+    FAIL_IF(EBPFPossibleCPUsToCount(0) != 1);
+    FAIL_IF(EBPFPossibleCPUsToCount(1) != 1);
+    FAIL_IF(EBPFPossibleCPUsToCount(16) != 16);
+    FAIL_IF(EBPFPossibleCPUsToCount(UINT16_MAX) != UINT16_MAX);
+    FAIL_IF(EBPFPossibleCPUsToCount(UINT16_MAX + 1) != UINT16_MAX);
+    PASS;
+}
+
+void EBPFRegisterTests(void)
+{
+    UtRegisterTest("EBPFCheckFlowTableTest01", EBPFCheckFlowTableTest01);
+    UtRegisterTest("EBPFCheckFlowTableTest02", EBPFCheckFlowTableTest02);
+    UtRegisterTest("EBPFPossibleCPUsToCountTest01", EBPFPossibleCPUsToCountTest01);
+}
+#endif /* UNITTESTS */
 
 #endif

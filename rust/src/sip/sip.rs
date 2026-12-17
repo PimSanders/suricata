@@ -1,4 +1,4 @@
-/* Copyright (C) 2019-2022 Open Information Security Foundation
+/* Copyright (C) 2019-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -20,7 +20,8 @@
 use crate::applayer::{self, *};
 use crate::core;
 use crate::core::{
-    sc_app_layer_parser_trigger_raw_stream_inspection, ALPROTO_UNKNOWN, IPPROTO_TCP, IPPROTO_UDP,
+    sc_app_layer_parser_trigger_raw_stream_inspection, ALPROTO_FAILED, ALPROTO_UNKNOWN,
+    IPPROTO_TCP, IPPROTO_UDP,
 };
 use crate::direction::Direction;
 use crate::flow::Flow;
@@ -34,6 +35,7 @@ use suricata_sys::sys::{
     AppLayerParserState, AppProto, SCAppLayerParserConfParserEnabled,
     SCAppLayerParserRegisterLogger, SCAppLayerParserStateIssetFlag,
     SCAppLayerProtoDetectConfProtoDetectionEnabled, SCAppLayerProtoDetectPMRegisterPatternCS,
+    SCAppLayerProtoDetectPMRegisterPatternCSwPP,
 };
 
 // app-layer-frame-documentation tag start: FrameType enum
@@ -49,10 +51,13 @@ pub enum SIPFrameType {
 }
 // app-layer-frame-documentation tag end: FrameType enum
 
+const SIP_TCP_MAX_HEADERS_LEN: usize = 65536;
+
 #[derive(AppLayerEvent)]
 pub enum SIPEvent {
-    IncompleteData,
     InvalidData,
+    HeadersTooLong,
+    InvalidHeaderValue,
 }
 
 #[derive(Default)]
@@ -62,6 +67,8 @@ pub struct SIPState {
     tx_id: u64,
     request_frame: Option<Frame>,
     response_frame: Option<Frame>,
+    request_hdr_scanned: usize,
+    response_hdr_scanned: usize,
 }
 
 impl State<SIPTransaction> for SIPState {
@@ -137,6 +144,9 @@ impl SIPState {
         match parse_request(input) {
             Ok((_, request)) => {
                 let mut tx = self.new_tx(Direction::ToServer);
+                if request.invalid_header_value {
+                    tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                }
                 sip_frames_ts(flow, &stream_slice, &request, tx.id);
                 tx.request = Some(request);
                 if let Ok((_, req_line)) = sip_take_line(input) {
@@ -146,10 +156,6 @@ impl SIPState {
                 return AppLayerResult::ok();
             }
             // app-layer-frame-documentation tag end: parse_request
-            Err(Err::Incomplete(_)) => {
-                self.set_event(SIPEvent::IncompleteData);
-                return AppLayerResult::err();
-            }
             Err(_) => {
                 self.set_event(SIPEvent::InvalidData);
                 return AppLayerResult::err();
@@ -157,9 +163,41 @@ impl SIPState {
         }
     }
 
-    fn parse_request_tcp(
-        &mut self, flow: *mut Flow, stream_slice: StreamSlice,
-    ) -> AppLayerResult {
+    /// Over TCP, a message is only parsed once its headers are complete:
+    /// on incomplete data the parser restarts from the beginning of the
+    /// message, so parsing partial headers would reparse them for every
+    /// new segment. The search for the end of headers resumes where the
+    /// previous call stopped, so trickled data is only scanned once.
+    fn tcp_wait_headers(
+        &mut self, input: &[u8], start: &[u8], direction: Direction,
+    ) -> Option<AppLayerResult> {
+        let scanned = if direction == Direction::ToServer {
+            &mut self.request_hdr_scanned
+        } else {
+            &mut self.response_hdr_scanned
+        };
+        let from = if *scanned <= start.len() {
+            scanned.saturating_sub(3)
+        } else {
+            0
+        };
+        if sip_headers_complete(&start[from..]) {
+            *scanned = 0;
+            return None;
+        }
+        *scanned = start.len();
+        if start.len() >= SIP_TCP_MAX_HEADERS_LEN {
+            self.set_event(SIPEvent::HeadersTooLong);
+            return Some(AppLayerResult::err());
+        }
+        let consumed = input.len() - start.len();
+        Some(AppLayerResult::incomplete(
+            consumed as u32,
+            (start.len() + 1) as u32,
+        ))
+    }
+
+    fn parse_request_tcp(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
         let input = stream_slice.as_slice();
         if input.is_empty() {
             return AppLayerResult::ok();
@@ -178,9 +216,15 @@ impl SIPState {
                 );
                 SCLogDebug!("ts: pdu {:?}", self.request_frame);
             }
+            if let Some(r) = self.tcp_wait_headers(input, start, Direction::ToServer) {
+                return r;
+            }
             match parse_request(start) {
                 Ok((rem, request)) => {
                     let mut tx = self.new_tx(Direction::ToServer);
+                    if request.invalid_header_value {
+                        tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                    }
                     let tx_id = tx.id;
                     sip_frames_ts(flow, &stream_slice, &request, tx_id);
                     tx.request = Some(request);
@@ -237,6 +281,9 @@ impl SIPState {
         match parse_response(input) {
             Ok((_, response)) => {
                 let mut tx = self.new_tx(Direction::ToClient);
+                if response.invalid_header_value {
+                    tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                }
                 sip_frames_tc(flow, &stream_slice, &response, tx.id);
                 tx.response = Some(response);
                 if let Ok((_, resp_line)) = sip_take_line(input) {
@@ -245,10 +292,6 @@ impl SIPState {
                 self.transactions.push_back(tx);
                 return AppLayerResult::ok();
             }
-            Err(Err::Incomplete(_)) => {
-                self.set_event(SIPEvent::IncompleteData);
-                return AppLayerResult::err();
-            }
             Err(_) => {
                 self.set_event(SIPEvent::InvalidData);
                 return AppLayerResult::err();
@@ -256,9 +299,7 @@ impl SIPState {
         }
     }
 
-    fn parse_response_tcp(
-        &mut self, flow: *mut Flow, stream_slice: StreamSlice,
-    ) -> AppLayerResult {
+    fn parse_response_tcp(&mut self, flow: *mut Flow, stream_slice: StreamSlice) -> AppLayerResult {
         let input = stream_slice.as_slice();
         if input.is_empty() {
             return AppLayerResult::ok();
@@ -277,9 +318,15 @@ impl SIPState {
                 );
                 SCLogDebug!("tc: pdu {:?}", self.request_frame);
             }
+            if let Some(r) = self.tcp_wait_headers(input, start, Direction::ToClient) {
+                return r;
+            }
             match parse_response(start) {
                 Ok((rem, response)) => {
                     let mut tx = self.new_tx(Direction::ToClient);
+                    if response.invalid_header_value {
+                        tx.tx_data.set_event(SIPEvent::InvalidHeaderValue as u8);
+                    }
                     let tx_id = tx.id;
                     sip_frames_tc(flow, &stream_slice, &response, tx_id);
                     tx.response = Some(response);
@@ -496,21 +543,49 @@ unsafe extern "C" fn sip_parse_response_tcp(
     state.parse_response_tcp(flow, stream_slice)
 }
 
+// enough for the longest probed method, the separator and the scheme
+const SIP_PROBE_MAX_LEN: u16 = 32;
+
+unsafe extern "C" fn sip_probing_parser(
+    _f: *const Flow, _direction: u8, input: *const u8, input_len: u32, rdir: *mut u8,
+) -> AppProto {
+    if input.is_null() || input_len == 0 {
+        return ALPROTO_UNKNOWN;
+    }
+    let buf = std::slice::from_raw_parts(input, input_len as usize);
+    match sip_probe_protocol(buf) {
+        Ok(_) => {
+            // only registered with the request patterns: a request may be
+            // seen first in the other direction when picked up midstream
+            *rdir = Direction::ToServer.into();
+            ALPROTO_SIP
+        }
+        Err(Err::Incomplete(_)) => ALPROTO_UNKNOWN,
+        Err(_) => ALPROTO_FAILED,
+    }
+}
+
 fn register_pattern_probe(proto: u8) -> i8 {
+    let methods_with_probe: Vec<&str> = vec![
+        "ACK\0",
+        "INFO\0",
+        "NOTIFY\0",
+        "SUBSCRIBE\0",
+        "OPTIONS\0",
+        "UPDATE\0",
+    ];
+
     let methods: Vec<&str> = vec![
         "REGISTER\0",
         "INVITE\0",
-        "ACK\0",
         "BYE\0",
         "CANCEL\0",
         "REFER\0",
         "PRACK\0",
-        "SUBSCRIBE\0",
-        "NOTIFY\0",
         "PUBLISH\0",
         "MESSAGE\0",
-        "INFO\0",
     ];
+
     let mut r = 0;
     unsafe {
         for method in methods {
@@ -524,6 +599,22 @@ fn register_pattern_probe(proto: u8) -> i8 {
                 Direction::ToServer as u8,
             );
         }
+
+        for method in methods_with_probe {
+            let depth = (method.len() - 1) as u16;
+            r |= SCAppLayerProtoDetectPMRegisterPatternCSwPP(
+                proto,
+                ALPROTO_SIP,
+                method.as_ptr() as *const std::os::raw::c_char,
+                depth,
+                0,
+                Direction::ToServer as u8,
+                Some(sip_probing_parser),
+                0,
+                SIP_PROBE_MAX_LEN,
+            );
+        }
+
         r |= SCAppLayerProtoDetectPMRegisterPatternCS(
             proto,
             ALPROTO_SIP,
@@ -532,16 +623,6 @@ fn register_pattern_probe(proto: u8) -> i8 {
             0,
             Direction::ToClient as u8,
         );
-        if proto == core::IPPROTO_UDP {
-            r |= SCAppLayerProtoDetectPMRegisterPatternCS(
-                proto,
-                ALPROTO_SIP,
-                "UPDATE\0".as_ptr() as *const std::os::raw::c_char,
-                "UPDATE".len() as u16,
-                0,
-                Direction::ToServer as u8,
-            );
-        }
     }
 
     if r == 0 {

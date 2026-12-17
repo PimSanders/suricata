@@ -34,7 +34,6 @@
 #include "tm-threads.h"
 
 #include "util-print.h"
-#include "util-unittest.h"
 
 #include "util-debug.h"
 
@@ -44,13 +43,13 @@
 #include "util-device-private.h"
 #include "util-proto-name.h"
 #include "util-logopenfile.h"
-#include "util-time.h"
 #include "output-json.h"
 #include "output-json-netflow.h"
 
 #include "stream-tcp-private.h"
 
-static SCJsonBuilder *CreateEveHeaderFromNetFlow(const Flow *f, int dir)
+static SCJsonBuilder *CreateEveHeaderFromNetFlow(
+        const Flow *f, int dir, OutputJsonCommonSettings *cfg)
 {
     char timebuf[64];
     char srcip[46] = {0}, dstip[46] = {0};
@@ -77,11 +76,15 @@ static SCJsonBuilder *CreateEveHeaderFromNetFlow(const Flow *f, int dir)
         }
     } else if (FLOW_IS_IPV6(f)) {
         if (dir == 0) {
-            PrintInet(AF_INET6, (const void *)&(f->src.address), srcip, sizeof(srcip));
-            PrintInet(AF_INET6, (const void *)&(f->dst.address), dstip, sizeof(dstip));
+            PrintInetIPv6(
+                    (const void *)&(f->src.address), srcip, sizeof(srcip), cfg->compress_ipv6);
+            PrintInetIPv6(
+                    (const void *)&(f->dst.address), dstip, sizeof(dstip), cfg->compress_ipv6);
         } else {
-            PrintInet(AF_INET6, (const void *)&(f->dst.address), srcip, sizeof(srcip));
-            PrintInet(AF_INET6, (const void *)&(f->src.address), dstip, sizeof(dstip));
+            PrintInetIPv6(
+                    (const void *)&(f->dst.address), srcip, sizeof(srcip), cfg->compress_ipv6);
+            PrintInetIPv6(
+                    (const void *)&(f->src.address), dstip, sizeof(dstip), cfg->compress_ipv6);
         }
     }
 
@@ -105,8 +108,9 @@ static SCJsonBuilder *CreateEveHeaderFromNetFlow(const Flow *f, int dir)
 #endif
 
     /* input interface */
-    if (f->livedev) {
-        SCJbSetString(js, "in_iface", f->livedev->dev);
+    LiveDevice *dev = LiveDeviceGetById(f->livedev_id);
+    if (dev) {
+        SCJbSetString(js, "in_iface", dev->dev);
     }
 
     JB_SET_STRING(js, "event_type", "netflow");
@@ -284,7 +288,7 @@ static int JsonNetFlowLogger(ThreadVars *tv, void *thread_data, Flow *f)
     SCEnter();
     OutputJsonThreadCtx *jhl = thread_data;
 
-    SCJsonBuilder *jb = CreateEveHeaderFromNetFlow(f, 0);
+    SCJsonBuilder *jb = CreateEveHeaderFromNetFlow(f, 0, &jhl->ctx->cfg);
     if (unlikely(jb == NULL))
         return TM_ECODE_OK;
     NetFlowLogEveToServer(jb, f);
@@ -294,7 +298,7 @@ static int JsonNetFlowLogger(ThreadVars *tv, void *thread_data, Flow *f)
 
     /* only log a response record if we actually have seen response packets */
     if (f->tosrcpktcnt) {
-        jb = CreateEveHeaderFromNetFlow(f, 1);
+        jb = CreateEveHeaderFromNetFlow(f, 1, &jhl->ctx->cfg);
         if (unlikely(jb == NULL))
             return TM_ECODE_OK;
         NetFlowLogEveToClient(jb, f);

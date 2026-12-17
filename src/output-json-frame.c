@@ -36,7 +36,6 @@
 
 #include "util-logopenfile.h"
 #include "util-misc.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 
 #include "detect-parse.h"
@@ -61,7 +60,6 @@
 #include "util-privs.h"
 #include "util-print.h"
 #include "util-proto-name.h"
-#include "util-optimize.h"
 #include "util-buffer.h"
 #include "util-validate.h"
 
@@ -292,7 +290,7 @@ static int FrameJsonUdp(ThreadVars *tv, JsonFrameLogThread *aft, const Packet *p
 
         /* First initialize the address info (5-tuple). */
         JsonAddrInfo addr = json_addr_info_zero;
-        JsonAddrInfoInit(p, LOG_DIR_PACKET, &addr);
+        JsonAddrInfoInit(p, LOG_DIR_PACKET, &addr, &json_output_ctx->eve_ctx->cfg);
 
         SCJsonBuilder *jb =
                 CreateEveHeader(p, LOG_DIR_PACKET, "frame", &addr, json_output_ctx->eve_ctx);
@@ -352,7 +350,7 @@ static int FrameJson(ThreadVars *tv, JsonFrameLogThread *aft, const Packet *p)
             if (frame->flags & FRAME_FLAG_LOGGED)
                 continue;
 
-            int64_t abs_offset = (int64_t)frame->offset + (int64_t)STREAM_BASE_OFFSET(stream);
+            int64_t abs_offset = (int64_t)frame->offset;
             int64_t win = STREAM_APP_PROGRESS(stream) - abs_offset;
 
             /* skip frame if threshold not yet reached, esp if frame length is
@@ -366,7 +364,7 @@ static int FrameJson(ThreadVars *tv, JsonFrameLogThread *aft, const Packet *p)
 
             /* First initialize the address info (5-tuple). */
             JsonAddrInfo addr = json_addr_info_zero;
-            JsonAddrInfoInit(p, LOG_DIR_PACKET, &addr);
+            JsonAddrInfoInit(p, LOG_DIR_PACKET, &addr, &json_output_ctx->eve_ctx->cfg);
 
             SCJsonBuilder *jb =
                     CreateEveHeader(p, LOG_DIR_PACKET, "frame", &addr, json_output_ctx->eve_ctx);
@@ -552,7 +550,6 @@ void JsonFrameLogRegister(void)
 {
     OutputPacketLoggerFunctions output_logger_functions = {
         .LogFunc = JsonFrameLogger,
-        .FlushFunc = OutputJsonLogFlush,
         .ConditionFunc = JsonFrameLogCondition,
         .ThreadInitFunc = JsonFrameLogThreadInit,
         .ThreadDeinitFunc = JsonFrameLogThreadDeinit,

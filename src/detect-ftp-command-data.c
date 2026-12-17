@@ -1,4 +1,4 @@
-/* Copyright (C) 2025 Open Information Security Foundation
+/* Copyright (C) 2025-2026 Open Information Security Foundation
  *
  * You can copy, redistribute or modify this Program under the terms of
  * the GNU General Public License version 2 as published by the Free
@@ -44,7 +44,7 @@
 #include "detect-ftp-command-data.h"
 
 #define KEYWORD_NAME "ftp.command_data"
-#define KEYWORD_DOC  "ftp-keywords.html#ftp-command_data"
+#define KEYWORD_DOC  "ftp-keywords.html#ftp-command-data"
 #define BUFFER_NAME  "ftp.command_data"
 #define BUFFER_DESC  "ftp command_data"
 
@@ -72,7 +72,9 @@ static bool DetectFTPCommandDataGetData(
     const char *b;
     uint8_t b_len;
     if (SCGetFtpCommandInfo(tx->command_descriptor.command_index, &b, NULL, &b_len)) {
-        if ((tx->request_length - b_len - 1) > 0) {
+        /* Compare rather than subtract: request_length is unsigned, so an
+         * empty request would wrap and yield a bogus length. */
+        if (tx->request != NULL && tx->request_length > (uint32_t)b_len + 1) {
             // command data starts here: advance past command + 1 space
             *buffer = tx->request + b_len + 1;
             *buffer_len = tx->request_length - b_len - 1;
@@ -94,14 +96,10 @@ void DetectFtpCommandDataRegister(void)
             "sticky buffer to match on the FTP command data buffer";
     sigmatch_table[DETECT_FTP_COMMAND_DATA].url = "/rules/" KEYWORD_DOC;
     sigmatch_table[DETECT_FTP_COMMAND_DATA].Setup = DetectFtpCommandDataSetup;
-    sigmatch_table[DETECT_FTP_COMMAND_DATA].flags |= SIGMATCH_NOOPT;
+    sigmatch_table[DETECT_FTP_COMMAND_DATA].flags |= SIGMATCH_NOOPT | SIGMATCH_SUPPORT_FIREWALL;
 
-    SCDetectHelperBufferMpmRegister(
-            BUFFER_NAME, BUFFER_DESC, ALPROTO_FTP, STREAM_TOSERVER, DetectFTPCommandDataGetData);
-
-    DetectBufferTypeSetDescriptionByName(BUFFER_NAME, BUFFER_DESC);
-
-    g_ftp_cmd_data_buffer_id = DetectBufferTypeGetByName(BUFFER_NAME);
+    g_ftp_cmd_data_buffer_id = SCDetectHelperBufferProgressMpmRegister(BUFFER_NAME, BUFFER_DESC,
+            ALPROTO_FTP, STREAM_TOSERVER, DetectFTPCommandDataGetData, FTP_STATE_FINISHED);
 
     SCLogDebug("registering " BUFFER_NAME " rule option");
 }

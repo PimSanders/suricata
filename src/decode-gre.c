@@ -37,7 +37,6 @@
 #include "decode-gre.h"
 
 #include "util-validate.h"
-#include "util-unittest.h"
 #include "util-debug.h"
 
 /**
@@ -259,6 +258,16 @@ int DecodeGRE(ThreadVars *tv, DecodeThreadVars *dtv, Packet *p, const uint8_t *p
             if (tp != NULL) {
                 PKT_SET_SRC(tp, PKT_SRC_DECODER_GRE);
                 PacketEnqueueNoLock(&tv->decode_pq,tp);
+            }
+            break;
+        }
+
+        case ETHERNET_TYPE_ERSPAN_III: {
+            Packet *tp = PacketTunnelPktSetup(
+                    tv, dtv, p, pkt + header_len, len - header_len, DECODE_TUNNEL_ERSPANIII);
+            if (tp != NULL) {
+                PKT_SET_SRC(tp, PKT_SRC_DECODER_GRE);
+                PacketEnqueueNoLock(&tv->decode_pq, tp);
             }
             break;
         }

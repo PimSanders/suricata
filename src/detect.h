@@ -27,6 +27,7 @@
 #include "suricata-common.h"
 #include "flow.h"
 
+#include "app-layer-parser.h"
 #include "detect-engine-proto.h"
 #include "detect-reference.h"
 #include "detect-metadata.h"
@@ -109,35 +110,6 @@ extern const struct SignatureProperties signature_properties[SIG_TYPE_MAX];
    -- Protocol
 */
 
-/* holds the values for different possible lists in struct Signature.
- * These codes are access points to particular lists in the array
- * Signature->init_data->smlists[DETECT_SM_LIST_MAX]. */
-enum DetectSigmatchListEnum {
-    /* list for non-payload per packet matches, e.g. ttl, flow keyword */
-    DETECT_SM_LIST_MATCH = 0,
-    /* list for payload and stream match */
-    DETECT_SM_LIST_PMATCH,
-
-    /* base64_data keyword uses some hardcoded logic so consider
-     * built-in
-     * TODO convert to inspect engine */
-    DETECT_SM_LIST_BASE64_DATA,
-
-    /* list for post match actions: flowbit set, flowint increment, etc */
-    DETECT_SM_LIST_POSTMATCH,
-
-    DETECT_SM_LIST_TMATCH, /**< post-detection tagging */
-
-    /* lists for alert thresholding and suppression */
-    DETECT_SM_LIST_SUPPRESS,
-    DETECT_SM_LIST_THRESHOLD,
-
-    DETECT_SM_LIST_MAX,
-
-    /* start of dynamically registered lists */
-    DETECT_SM_LIST_DYNAMIC_START = DETECT_SM_LIST_MAX,
-};
-
 /* used for Signature->list, which indicates which list
  * we're adding keywords to in cases of sticky buffers like
  * file_data */
@@ -160,6 +132,7 @@ enum {
 };
 
 #define ADDRESS_FLAG_NOT            0x01 /**< address is negated */
+#define ADDRESS_FLAG_RANGE          0x02 /**< address has range */
 
 /** \brief address structure for use in the detection engine.
  *
@@ -183,6 +156,8 @@ typedef struct DetectAddress_ {
 typedef struct DetectAddressHead_ {
     DetectAddress *ipv4_head;
     DetectAddress *ipv6_head;
+
+    bool contains_range;
 } DetectAddressHead;
 
 
@@ -248,7 +223,7 @@ typedef struct DetectPort_ {
 #define SIG_FLAG_APPLAYER               BIT_U32(6) /**< signature applies to app layer instead of packets */
 #define SIG_FLAG_TXBOTHDIR              BIT_U32(7) /**< signature needs tx with both directions to match */
 
-// vacancy
+#define SIG_FLAG_FW_HOOK_LTE BIT_U32(8) /**< Signature::app_progress_hook is to be used as LTE */
 
 #define SIG_FLAG_REQUIRE_PACKET         BIT_U32(9)  /**< signature is requiring packet match */
 #define SIG_FLAG_REQUIRE_STREAM         BIT_U32(10) /**< signature is requiring stream match */
@@ -292,6 +267,7 @@ typedef struct DetectPort_ {
 #define SIG_FLAG_INIT_BIDIREC               BIT_U32(3)  /**< signature has bidirectional operator */
 #define SIG_FLAG_INIT_FIRST_IPPROTO_SEEN                                                           \
     BIT_U32(4) /** < signature has seen the first ip_proto keyword */
+#define SIG_FLAG_INIT_FRAME BIT_U32(5)                  /**< signature uses frames */
 #define SIG_FLAG_INIT_STATE_MATCH           BIT_U32(6)  /**< signature has matches that require stateful inspection */
 #define SIG_FLAG_INIT_NEED_FLUSH            BIT_U32(7)
 #define SIG_FLAG_INIT_PRIO_EXPLICIT                                                                \
@@ -389,7 +365,7 @@ typedef struct TransformData_ {
 
 typedef struct DetectEngineTransforms {
     TransformData transforms[DETECT_TRANSFORMS_MAX];
-    int cnt;
+    uint8_t cnt;
 } DetectEngineTransforms;
 
 /** callback for getting the buffer we need to prefilter/inspect */
@@ -422,7 +398,8 @@ typedef struct DetectEngineAppInspectionEngine_ {
     bool match_on_null;
     uint16_t sm_list;
     uint16_t sm_list_base; /**< base buffer being transformed */
-    int16_t progress;
+    uint8_t progress;
+    uint8_t sub_state; /**< matches tx type */
 
     struct {
         union {
@@ -453,6 +430,9 @@ typedef struct DetectBufferType_ {
     bool mpm;
     bool packet; /**< compat to packet matches */
     bool frame;  /**< is about Frame inspection */
+    /** the buffer's keywords can change as the transaction advances: run
+     *  the inspect engine on every tx update instead of only at its progress. */
+    bool run_always;
     bool supports_transforms;
     bool multi_instance; /**< buffer supports multiple buffer instances per tx */
     void (*SetupCallback)(
@@ -549,6 +529,9 @@ enum SignatureHookType {
     SIGNATURE_HOOK_TYPE_APP,
 };
 
+/** detect table identifiers, ordered by how they logically
+ *  evaluated. Used in rule ordering to ensure the correct order
+ *  of rule actions. */
 enum DetectTable {
     DETECT_TABLE_NOT_SET = 0,
     DETECT_TABLE_PACKET_PRE_FLOW,
@@ -574,9 +557,11 @@ typedef struct SignatureHook_ {
     union {
         struct {
             AppProto alproto;
+            /** sub state for a specific transaction type or 0 if not used */
+            uint8_t sub_state;
             /** progress value of the app-layer hook specified in the rule. Sets the app_proto
              *  specific progress value. */
-            int app_progress;
+            uint8_t app_progress;
         } app;
         struct {
             enum SignatureHookPkt ph;
@@ -600,6 +585,9 @@ typedef struct SignatureInitData_ {
      * skip it for ip-only */
     bool src_contains_negation;
     bool dst_contains_negation;
+    /* see if the address contains range and skip it from iponly engine */
+    bool src_contains_range;
+    bool dst_contains_range;
 
     /** see if any of the sigmatches supports an enabled prefilter */
     bool has_possible_prefilter;
@@ -628,7 +616,14 @@ typedef struct SignatureInitData_ {
     int list;
     bool list_set;
 
+    /* Total number of times flowbits keyword is referenced in this signature (flowbits:noalert; not
+     * included) */
+    uint16_t total_flowbits;
+
     DetectEngineTransforms transforms;
+
+    /** rule protocol settings */
+    DetectProto proto;
 
     /** score to influence rule grouping. A higher value leads to a higher
      *  likelihood of a rulegroup with this sig ending up as a contained
@@ -683,8 +678,8 @@ typedef struct Signature_ {
     uint8_t action;
     uint8_t file_flags;
 
-    /** addresses, ports and proto this sig matches on */
-    DetectProto proto;
+    /** rule protocol: can be NULL if the check can be skipped */
+    DetectProto *proto;
 
     /* scope setting for the action: enum ActionScope */
     uint8_t action_scope;
@@ -703,6 +698,10 @@ typedef struct Signature_ {
 
     /** firewall: progress value for this signature */
     uint8_t app_progress_hook;
+    /** firewall: sub state (transaction type) of the hook on protocols with sub
+     *  states (http2 stream/global, DoH2); 0 when the hook has no sub state.
+     *  Signatures are zero initialized, so unused stays 0. */
+    uint8_t sub_state;
 
     DetectMatchAddressIPv4 *addr_dst_match4;
     DetectMatchAddressIPv4 *addr_src_match4;
@@ -784,7 +783,8 @@ typedef struct DetectBufferMpmRegistry_ {
                 InspectionMultiBufferGetDataPtr GetMultiData;
             };
             AppProto alproto;
-            int tx_min_progress;
+            uint8_t tx_min_progress;
+            uint8_t sub_state;
         } app_v2;
 
         /* pkt matching: use if type == DETECT_BUFFER_MPM_TYPE_PKT */
@@ -906,6 +906,39 @@ enum DetectEngineType
     DETECT_ENGINE_TYPE_TENANT = 3,
 };
 
+enum DetectFirewallPacketPolicies {
+    DETECT_FIREWALL_POLICY_PACKET_FILTER,
+    DETECT_FIREWALL_POLICY_PRE_FLOW,
+    DETECT_FIREWALL_POLICY_PRE_STREAM,
+#define DETECT_FIREWALL_POLICY_SIZE DETECT_FIREWALL_POLICY_PRE_STREAM + 1
+};
+
+/** Single Firewall Policy */
+struct DetectFirewallPolicy {
+    uint8_t action;       /**< same as Signature::action. Action flags to apply on policy match. */
+    uint8_t action_scope; /**< same as Signature::action_scope. Scope argument for the action. */
+};
+
+struct DetectFirewallAppPolicy {
+    AppProto alproto;
+    uint8_t sub_state;
+    uint8_t progress;
+    uint8_t direction;
+    struct DetectFirewallPolicy policy;
+    /* signature that will be logged if the policy includes "alert". Will
+     * be set to NULL if alert is not part of the policy. */
+    Signature *alert_signature;
+};
+
+struct DetectFirewallPolicies {
+    /** policy for packet_filter, pre_flow, pre_stream hooks */
+    struct DetectFirewallPolicy pkt[DETECT_FIREWALL_POLICY_SIZE];
+    Signature *pkt_policy_signatures[DETECT_FIREWALL_POLICY_SIZE];
+
+    /* hash table with policies, hashed by alproto, sub_state, progress and direction */
+    HashTable *app_policies;
+};
+
 /* Flow states:
  *  toserver
  *  toclient
@@ -934,10 +967,11 @@ typedef struct DetectEngineCtx_ {
     bool failure_fatal;
     uint8_t flags;       /**< only DE_QUIET */
     uint8_t mpm_matcher; /**< mpm matcher this ctx uses */
+    uint8_t max_flowbits; /**< maximum number of flowbits per signature */
+    uint32_t tenant_id;
+
     MpmConfig *mpm_cfg;
     uint8_t spm_matcher; /**< spm matcher this ctx uses */
-
-    uint32_t tenant_id;
 
     Signature *sig_list;
     uint32_t sig_cnt;
@@ -958,6 +992,9 @@ typedef struct DetectEngineCtx_ {
 
     /* main sigs */
     DetectEngineLookupFlow flow_gh[FLOW_STATES];
+
+    /** firewall policy table entry point */
+    struct DetectFirewallPolicies *fw_policies;
 
     /* init phase vars */
     HashListTable *sgh_hash_table;
@@ -1016,6 +1053,9 @@ typedef struct DetectEngineCtx_ {
     /** sgh for signatures that match against invalid packets. In those cases
      *  we can't lookup by proto, address, port as we don't have these */
     struct SigGroupHead_ *decoder_event_sgh;
+
+    /** sgh for `alert ether` / `alert arp` etc. */
+    struct SigGroupHead_ *eth_non_ip_sgh;
 
     /* Maximum size of the buffer for decoded base64 data. */
     uint16_t base64_decode_max_len;
@@ -1168,7 +1208,7 @@ typedef struct DetectEngineCtx_ {
  * This callback is added to the current detection engine and will be
  * copied to all future detection engines over rule reloads.
  */
-void SCDetectEngineRegisterRateFilterCallback(SCDetectRateFilterFunc cb, void *arg);
+bool SCDetectEngineRegisterRateFilterCallback(SCDetectRateFilterFunc cb, void *arg);
 
 /* Engine groups profiles (low, medium, high, custom) */
 enum {
@@ -1197,8 +1237,10 @@ typedef struct SignatureNonPrefilterStore_ {
 
 /** array of TX inspect rule candidates */
 typedef struct RuleMatchCandidateTx {
-    SigIntId id;            /**< internal signature id */
-    uint32_t *flags;        /**< inspect flags ptr */
+    SigIntId id;           /**< internal signature id */
+    bool fw_lte_counted;   /**< counted in the firewall LTE hook coverage */
+    bool fw_lte_header_ok; /**< firewall LTE coverage already passed the rule header check */
+    uint32_t *flags;       /**< inspect flags ptr */
     union {
         struct {
             bool stream_stored;
@@ -1239,6 +1281,14 @@ typedef struct SigJsonContent {
     char json_content[SIG_JSON_CONTENT_ITEM_LEN];
 } SigJsonContent;
 
+/* byte_extract/byte_math slot: the value, the "written this detect
+ * run" marker and the writing signature */
+typedef struct ByteVarSlot_ {
+    uint64_t value;
+    uint8_t set;
+    const Signature *writer;
+} ByteVarSlot;
+
 /**
   * Detection engine thread data.
   */
@@ -1276,12 +1326,16 @@ typedef struct DetectEngineThreadCtx_ {
      * prototype held by DetectEngineCtx. */
     SpmThreadCtx *spm_thread_ctx;
 
-    /* byte_* values */
-    uint64_t *byte_values;
+    /* byte_extract/byte_math slots: value + "written this detect run"
+     * marker + writing signature, cleared per run for the slots the run
+     * wrote; an unwritten slot reads as unset (nil) to scripts */
+    ByteVarSlot *byte_values;
 
     SigJsonContent *json_content;
     uint8_t json_content_capacity;
     uint8_t json_content_len;
+    /* true if tx_id is set */
+    bool tx_id_set;
 
     /* counter for the filestore array below -- up here for cache reasons. */
     uint16_t filestore_cnt;
@@ -1290,33 +1344,53 @@ typedef struct DetectEngineThreadCtx_ {
     StatsCounterId counter_alerts;
     /** id for discarded alerts counter */
     StatsCounterId counter_alerts_overflow;
+    /** id for firewall discarded alerts counter */
+    StatsCounterId counter_firewall_discarded_alerts;
     /** id for suppressed alerts counter */
     StatsCounterId counter_alerts_suppressed;
 #ifdef PROFILING
     StatsCounterAvgId counter_mpm_list;
     StatsCounterAvgId counter_match_list;
 #endif
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    uint64_t fuzzed_pcre_len;
+#endif
 
     struct {
         InspectionBuffer *buffers;
+        /** same list ids, for engines inspected in the other direction than
+         *  the pass: their getters must not touch the contents cached for
+         *  the pass, as refetching is not idempotent for streaming getters */
+        InspectionBuffer *xdir_buffers;
         uint32_t buffers_size;          /**< in number of elements */
         uint32_t to_clear_idx;
         uint32_t *to_clear_queue;
+        uint32_t xdir_to_clear_idx;
+        uint32_t *xdir_to_clear_queue;
+        bool use_xdir; /**< the buffer getters use ::xdir_buffers */
     } inspect;
 
     struct {
         /** inspection buffers for more complex case. As we can inspect multiple
          *  buffers in parallel, we need this extra wrapper struct */
         InspectionBufferMultipleForList *buffers;
+        /** same list ids, for engines inspected in the other direction than
+         *  the pass: their getters must not touch the contents cached for
+         *  the pass, as refetching is not idempotent for streaming getters */
+        InspectionBufferMultipleForList *xdir_buffers;
         uint32_t buffers_size;                      /**< in number of elements */
         uint32_t to_clear_idx;
         uint32_t *to_clear_queue;
+        uint32_t xdir_to_clear_idx;
+        uint32_t *xdir_to_clear_queue;
     } multi_inspect;
 
-    /* true if tx_id is set */
-    bool tx_id_set;
     /** ID of the transaction currently being inspected. */
     uint64_t tx_id;
+    /** Transaction data of the transaction currently being inspected, as the
+     *  app-layer parser knows it (the flow's own transaction, not an inner one
+     *  handed to a keyword). Valid while tx_id_set is true. */
+    struct AppLayerTxData *tx_data;
     int64_t frame_id;
     uint64_t frame_inspect_progress; /**< used to set Frame::inspect_progress after all inspection
                                         on a frame is complete. */
@@ -1332,6 +1406,9 @@ typedef struct DetectEngineThreadCtx_ {
     /** array of signature pointers we're going to inspect in the detection
      *  loop. */
     Signature **match_array;
+    /** temporary array of signature pointers we're going to inspect in the
+     *   detection loop. */
+    const Signature **replace;
     /** size of the array in items (mem size if * sizeof(Signature *)
      *  Only used during initialization. */
     uint32_t match_array_len;
@@ -1340,6 +1417,14 @@ typedef struct DetectEngineThreadCtx_ {
 
     RuleMatchCandidateTx *tx_candidates;
     uint32_t tx_candidates_size;
+    /* highest slot index written this run, -1 if none; the per-run
+     * clear only walks up to it */
+    int32_t byte_values_max;
+
+    /** Per hook LTE coverage of the current tx walk. Kept here instead of in
+     *  the per-tx firewall state so IDS traffic does not pay to clear it.
+     *  Cleared by the firewall coverage build on first use in a walk. */
+    uint32_t fw_lte_cover[APP_LAYER_MAX_PROGRESS];
 
     MpmThreadCtx mtc; /**< thread ctx for the mpm */
     /* work queue for post-rule matching affecting prefilter */
@@ -1383,6 +1468,18 @@ typedef struct DetectEngineThreadCtx_ {
     /** stat of lua memory limit errors. */
     StatsCounterId lua_memory_limit_errors;
 
+    /** stats id for luaxform (transform) errors */
+    StatsCounterId lua_transform_errors;
+
+    /** stats id for luaxform blocked function counts */
+    StatsCounterId lua_transform_blocked_function_errors;
+
+    /** stats id for luaxform instruction limit errors */
+    StatsCounterId lua_transform_instruction_limit_errors;
+
+    /** stats id for luaxform memory limit errors */
+    StatsCounterId lua_transform_memory_limit_errors;
+
 #ifdef DEBUG
     uint64_t pkt_stream_add_cnt;
     uint64_t payload_mpm_cnt;
@@ -1413,6 +1510,9 @@ typedef struct DetectEngineThreadCtx_ {
 #endif
 } DetectEngineThreadCtx;
 
+// forward declaration
+typedef struct SCJsonBuilder SCJsonBuilder;
+
 /** \brief element in sigmatch type table.
  */
 typedef struct SigTableElmt_ {
@@ -1430,11 +1530,11 @@ typedef struct SigTableElmt_ {
         uint8_t flags, File *, const Signature *, const SigMatchCtx *);
 
     /** InspectionBuffer transformation callback */
-    void (*Transform)(DetectEngineThreadCtx *, InspectionBuffer *, void *context);
-    bool (*TransformValidate)(const uint8_t *content, uint16_t content_len, void *context);
+    void (*Transform)(DetectEngineThreadCtx *, InspectionBuffer *, const void *context);
+    bool (*TransformValidate)(const uint8_t *content, uint16_t content_len, const void *context);
 
     /** Transform identity callback */
-    void (*TransformId)(const uint8_t **data, uint32_t *length, void *context);
+    void (*TransformId)(const uint8_t **data, uint32_t *length, const void *context);
 
     /** keyword setup function pointer */
     int (*Setup)(DetectEngineCtx *, Signature *, const char *);
@@ -1462,6 +1562,9 @@ typedef struct SigTableElmt_ {
 
     // Cleanup function for freeing rust allocated name or such
     void (*Cleanup)(struct SigTableElmt_ *);
+
+    // Cleanup function for freeing rust allocated name or such
+    void (*JsonAdditionalInfo)(struct SCJsonBuilder *);
 } SigTableElmt;
 
 /* event code */
@@ -1538,6 +1641,8 @@ typedef struct PrefilterEngineList_ {
 
     SignatureMask pkt_mask; /**< mask for pkt engines */
 
+    uint8_t sub_state;
+
     enum SignatureHookPkt pkt_hook;
 
     /** Context for matching. Might be MpmCtx for MPM engines, other ctx'
@@ -1555,6 +1660,11 @@ typedef struct PrefilterEngineList_ {
     /** Free function for pectx data. If NULL the memory is not freed. */
     void (*Free)(void *pectx);
 
+    /** Run this tx engine on every tx update, regardless of tx progress.
+     *  Only used with Tx Engines. The engine keeps its real tx_min_progress,
+     *  so it still takes part in the progress bookkeeping. */
+    bool run_always;
+
     const char *name;
     /* global id for this prefilter */
     uint32_t gid;
@@ -1571,14 +1681,22 @@ typedef struct PrefilterEngine_ {
             SignatureMask mask; /**< mask for pkt engines */
             uint8_t hook;       /**< enum SignatureHookPkt */
         } pkt;
-        /** Minimal Tx progress we need before running the engine. Only used
-         *  with Tx Engine. Set to -1 for all states. */
-        int8_t tx_min_progress;
+        struct {
+            /** Minimal Tx progress we need before running the engine. Only used
+             *  with Tx Engine. Set to -1 for all states. */
+            int8_t tx_min_progress;
+            uint8_t sub_state;
+        } app;
         uint8_t frame_type;
     } ctx;
 
     bool is_last;
     bool is_last_for_progress;
+
+    /** Tx engine must run on every tx update even once the tx progressed past
+     *  its tx_min_progress. Kept separate from tx_min_progress (-1 is the
+     *  proto-agnostic packet-style sentinel). */
+    bool run_always;
 
     /** Context for matching. Might be MpmCtx for MPM engines, other ctx'
      *  for other engines. */
@@ -1646,64 +1764,12 @@ typedef struct SigGroupHead_ {
 
 } SigGroupHead;
 
-/** sigmatch has no options, so the parser shouldn't expect any */
-#define SIGMATCH_NOOPT BIT_U32(0)
-/** sigmatch is compatible with a ip only rule */
-#define SIGMATCH_IPONLY_COMPAT          BIT_U16(1)
-/** sigmatch is compatible with a decode event only rule */
-#define SIGMATCH_DEONLY_COMPAT          BIT_U16(2)
-
-// vacancy
-
-/** sigmatch may have options, so the parser should be ready to
- *  deal with both cases */
-#define SIGMATCH_OPTIONAL_OPT BIT_U32(4)
-/** input may be wrapped in double quotes. They will be stripped before
- *  input data is passed to keyword parser */
-#define SIGMATCH_QUOTES_OPTIONAL BIT_U32(5)
-/** input MUST be wrapped in double quotes. They will be stripped before
- *  input data is passed to keyword parser. Missing double quotes lead to
- *  error and signature invalidation. */
-#define SIGMATCH_QUOTES_MANDATORY BIT_U32(6)
-/** negation parsing is handled by the rule parser. Signature::init_data::negated
- *  will be set to true or false prior to calling the keyword parser. Exclamation
- *  mark is stripped from the input to the keyword parser. */
-#define SIGMATCH_HANDLE_NEGATION BIT_U32(7)
-/** keyword is a content modifier */
-#define SIGMATCH_INFO_CONTENT_MODIFIER BIT_U32(8)
-/** keyword is a sticky buffer */
-#define SIGMATCH_INFO_STICKY_BUFFER BIT_U32(9)
-/** keyword is deprecated: used to suggest an alternative */
-#define SIGMATCH_INFO_DEPRECATED BIT_U32(10)
-/** strict parsing is enabled */
-#define SIGMATCH_STRICT_PARSING BIT_U32(11)
-/** keyword supported by firewall rules */
-#define SIGMATCH_SUPPORT_FIREWALL BIT_U32(12)
-/** keyword supporting setting an optional direction */
-#define SIGMATCH_SUPPORT_DIR BIT_U32(13)
-/** keyword is a multi buffer */
-#define SIGMATCH_INFO_MULTI_BUFFER BIT_U32(14)
-/** keyword is a unsigned 8-bit integer */
-#define SIGMATCH_INFO_UINT8 BIT_U32(15)
-/** keyword is a unsigned 16-bit integer */
-#define SIGMATCH_INFO_UINT16 BIT_U32(16)
-/** keyword is a unsigned 32-bit integer */
-#define SIGMATCH_INFO_UINT32 BIT_U32(17)
-/** keyword is a unsigned 64-bit integer */
-#define SIGMATCH_INFO_UINT64 BIT_U32(18)
-/** keyword is a multi uint */
-#define SIGMATCH_INFO_MULTI_UINT BIT_U32(19)
-/** keyword is an uint with enumeration stringer */
-#define SIGMATCH_INFO_ENUM_UINT BIT_U32(20)
-/** keyword is an uint with bitflags */
-#define SIGMATCH_INFO_BITFLAGS_UINT BIT_U32(21)
-
-enum DetectEngineTenantSelectors
-{
-    TENANT_SELECTOR_UNKNOWN = 0,    /**< not set */
-    TENANT_SELECTOR_DIRECT,         /**< method provides direct tenant id */
-    TENANT_SELECTOR_VLAN,           /**< map vlan to tenant id */
-    TENANT_SELECTOR_LIVEDEV,        /**< map livedev to tenant id */
+enum DetectEngineTenantSelectors {
+    TENANT_SELECTOR_UNKNOWN = 0, /**< not set */
+    TENANT_SELECTOR_DIRECT,      /**< method provides direct tenant id */
+    TENANT_SELECTOR_VLAN,        /**< map vlan to tenant id */
+    TENANT_SELECTOR_LIVEDEV,     /**< map livedev to tenant id */
+    TENANT_SELECTOR_TUNNEL,      /**< map tunnel id to tenant id */
 };
 
 typedef struct DetectEngineTenantMapping_ {

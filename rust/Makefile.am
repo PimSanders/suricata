@@ -1,17 +1,21 @@
-SUBDIRS =	ffi \
+SUBDIRS =	derive \
+		ffi \
 		htp \
 		sys \
 		suricatasc \
 		suricatactl
 
-EXTRA_DIST =	.cargo/config.toml.in \
+EXTRA_DIST =	.cargo/audit.toml \
+		.cargo/config.toml.in \
 		Cargo.lock \
 		Cargo.toml \
 		cbindgen.toml \
+		deny.toml \
 		derive \
 		derive/Cargo.toml \
 		dist/htp/htp_rs.h \
 		dist/rust-bindings.h \
+		dist/rust-ffi.h \
 		ffi \
 		htp \
 		src \
@@ -49,13 +53,15 @@ if RUST_CROSS_COMPILE
 RUST_TARGET = --target $(host_triplet)
 endif
 
+CARGO_ENV =	RUSTC="$(RUSTC)" RUSTDOC="$(RUSTDOC)"
+
 if HAVE_CYGPATH
-CARGO_ENV =	@rustup_home@ \
+CARGO_ENV +=	@rustup_home@ \
 		CARGO_HOME="$(CARGO_HOME)" \
 		CARGO_TARGET_DIR="$(e_rustdir)/target" \
 		SURICATA_LUA_SYS_HEADER_DST="$(e_rustdir)/gen"
 else
-CARGO_ENV =	@rustup_home@ \
+CARGO_ENV +=	@rustup_home@ \
 		CARGO_HOME="$(CARGO_HOME)" \
 		CARGO_TARGET_DIR="$(abs_top_builddir)/rust/target" \
 		SURICATA_LUA_SYS_HEADER_DST="$(abs_top_builddir)/rust/gen"
@@ -66,7 +72,7 @@ CARGO_ENV +=	LOCALSTATEDIR=$(e_localstatedir)
 # To pass specific CFLAGS to Lua.
 CARGO_ENV +=	SURICATA_LUA_SYS_CFLAGS="$(SURICATA_LUA_SYS_CFLAGS)"
 
-all-local: Cargo.toml
+all-local: Cargo.toml Cargo.lock ffi/Cargo.toml
 	mkdir -p $(abs_top_builddir)/rust/gen
 	cd $(abs_top_srcdir)/rust && \
 		CC="$(CC)" AR="$(AR)" RANLIB="$(RANLIB)"\
@@ -82,9 +88,10 @@ all-local: Cargo.toml
 			$(RUST_SURICATA_LIBDIR)/${RUST_SURICATA_LIBNAME}; \
 	fi
 	$(MAKE) gen/rust-bindings.h
+	$(MAKE) gen/rust-ffi.h
 	$(MAKE) gen/htp/htp_rs.h
 	if test -e Cargo.lock.in; then \
-		cp Cargo.lock Cargo.lock.in; \
+		cp -p Cargo.lock Cargo.lock.in; \
 	fi
 
 install-exec-local:
@@ -111,7 +118,7 @@ check-bindgen-bindings:
 if HAVE_BINDGEN
 	if test "$(top_srcdir)" = "$(top_builddir)"; then \
 		cp sys/src/sys.rs sys/src/sys.rs.orig; \
-		$(MAKE) update-bindings; \
+		$(MAKE) update-bindings || exit 1; \
 		if diff sys/src/sys.rs sys/src/sys.rs.orig > /dev/null 2>&1; then \
 			rm -f sys/src/sys.rs.orig; \
 		else \
@@ -125,17 +132,23 @@ else
 endif
 
 check:
+if HAVE_RUSTDOC
 	cd $(abs_top_srcdir)/rust && \
-		$(CARGO_ENV) RUSTDOC=$(RUSTDOC) \
-		$(CARGO) test --all $(RELEASE) --features "$(RUST_FEATURES)"
+		$(CARGO_ENV) \
+		$(CARGO) test --workspace $(RELEASE) --features "$(RUST_FEATURES)"
 	$(MAKE) check-bindgen-bindings
+else
+	@echo "error: --enable-rustdoc not configured, can't perform self-tests"
+	exit 1
+endif
 
 vendor:
 	$(CARGO_ENV) $(CARGO) vendor
 
 update-bindings:
 if HAVE_BINDGEN
-	CARGO=$(CARGO) $(CBINDGEN) --quiet --config cbindgen.toml src/jsonbuilder.rs -o gen/jsonbuilder.h
+	$(CARGO_ENV) CARGO=$(CARGO) $(CBINDGEN) --quiet --config cbindgen.toml \
+		src/jsonbuilder.rs -o gen/jsonbuilder.h
 	$(BINDGEN) \
 		-o sys/src/sys.rs.tmp \
 		--rust-target 1.68 \
@@ -151,6 +164,9 @@ if HAVE_BINDGEN
 		--no-copy 'AppLayerTxData' \
 		--allowlist-function 'SC.*' \
 		--allowlist-var 'SC.*' \
+		--allowlist-var 'SIGMATCH.*' \
+		--allowlist-type 'DetectSigmatchListEnum' \
+		--allowlist-type 'PacketL3Types' \
 		--opaque-type 'SCConfNode' \
 		--allowlist-type 'ThreadVars.?' \
 		--opaque-type 'ThreadVars.?' \
@@ -168,7 +184,7 @@ endif
 if HAVE_CBINDGEN
 gen/rust-bindings.h: $(RUST_SURICATA_LIB) cbindgen.toml
 	cd $(abs_top_srcdir)/rust && \
-		CARGO=$(CARGO) $(CBINDGEN) --config $(abs_top_srcdir)/rust/cbindgen.toml \
+		$(CARGO_ENV) CARGO=$(CARGO) $(CBINDGEN) --config $(abs_top_srcdir)/rust/cbindgen.toml \
 		--quiet --verify --output $(abs_top_builddir)/rust/gen/rust-bindings.h || true
 else
 gen/rust-bindings.h:
@@ -177,18 +193,32 @@ endif
 if HAVE_CBINDGEN
 gen/htp/htp_rs.h: $(RUST_SURICATA_LIB) htp/cbindgen.toml
 	cd $(abs_top_srcdir)/rust/htp && \
-		CARGO=$(CARGO) $(CBINDGEN) --config $(abs_top_srcdir)/rust/htp/cbindgen.toml \
+		$(CARGO_ENV) CARGO=$(CARGO) $(CBINDGEN) --config $(abs_top_srcdir)/rust/htp/cbindgen.toml \
 		--quiet --verify --output $(abs_top_builddir)/rust/gen/htp/htp_rs.h || true
 else
 gen/htp/htp_rs.h:
 endif
 
+if HAVE_CBINDGEN
+gen/rust-ffi.h: $(RUST_SURICATA_LIB) ffi/cbindgen.toml
+	cd $(abs_top_srcdir)/rust/ffi && \
+		$(CARGO_ENV) CARGO=$(CARGO) $(CBINDGEN) --config $(abs_top_srcdir)/rust/ffi/cbindgen.toml \
+		--quiet --verify --output $(abs_top_builddir)/rust/gen/rust-ffi.h || true
+else
+gen/rust-ffi.h:
+endif
+
 doc:
-	CARGO_HOME=$(CARGO_HOME) RUSTDOC=$(RUSTDOC) $(CARGO) doc --all-features --no-deps
+if HAVE_RUSTDOC
+	$(CARGO_ENV) $(CARGO) doc --all-features --no-deps
+else
+	@echo "error: --enable-rustdoc not configured, can't build documentation"
+	exit 1
+endif
 
 if HAVE_CBINDGEN
 dist/rust-bindings.h:
-	CARGO=$(CARGO) $(CBINDGEN) --config $(abs_top_srcdir)/rust/cbindgen.toml \
+	$(CARGO_ENV) CARGO=$(CARGO) $(CBINDGEN) --config $(abs_top_srcdir)/rust/cbindgen.toml \
 		--quiet --output $(abs_top_builddir)/rust/dist/rust-bindings.h
 else
 dist/rust-bindings.h:
@@ -197,14 +227,25 @@ endif
 if HAVE_CBINDGEN
 dist/htp/htp_rs.h:
 	cd $(abs_top_srcdir)/rust/htp && \
-	CARGO=$(CARGO) $(CBINDGEN) --config cbindgen.toml \
+	$(CARGO_ENV) CARGO=$(CARGO) $(CBINDGEN) --config cbindgen.toml \
 		--quiet --output $(abs_top_builddir)/rust/dist/htp/htp_rs.h
 else
 dist/htp/htp_rs.h:
 endif
 
+if HAVE_CBINDGEN
+dist/rust-ffi.h:
+	cd $(abs_top_srcdir)/rust/ffi && \
+	$(CARGO_ENV) CARGO=$(CARGO) $(CBINDGEN) --config cbindgen.toml \
+		--quiet --output $(abs_top_builddir)/rust/dist/rust-ffi.h
+else
+dist/rust-ffi.h:
+endif
+
 Cargo.toml: Cargo.toml.in
 
 update-lock: Cargo.toml
-	$(CARGO) update
+	$(CARGO_ENV) $(CARGO) update
 	mv Cargo.lock Cargo.lock.in
+
+ffi/Cargo.toml: ffi/Cargo.toml.in

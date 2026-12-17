@@ -42,7 +42,6 @@
 /* Need to get the DEvents[] array */
 
 #include "detect-engine-event.h"
-#include "util-unittest.h"
 
 #define PARSE_REGEX "\\S[0-9A-z_]+[.][A-z0-9_+.]+$"
 
@@ -186,10 +185,7 @@ static int DetectEngineEventMatch (DetectEngineThreadCtx *det_ctx,
 
 static bool OutdatedEvent(const char *raw)
 {
-    if (strcmp(raw, "decoder.udp.hlen_invalid") == 0) {
-        return true;
-    }
-    return false;
+    return strcmp(raw, "decoder.udp.hlen_invalid") == 0;
 }
 
 /**

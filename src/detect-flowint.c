@@ -34,7 +34,6 @@
 #include "util-spm.h"
 #include "util-var-name.h"
 #include "util-debug.h"
-#include "util-unittest.h"
 #include "util-unittest-helper.h"
 
 #include "detect-parse.h"
@@ -153,16 +152,16 @@ int DetectFlowintMatch(DetectEngineThreadCtx *det_ctx,
     if (fv != NULL && fv->datatype == FLOWVAR_TYPE_INT) {
         if (sfd->modifier == FLOWINT_MODIFIER_ADD) {
             SCLogDebug("Adding %u to %s", targetval, sfd->name);
-            FlowVarAddIntNoLock(p->flow, sfd->idx, fv->data.fv_int.value +
-                           targetval);
+            uint32_t val = SCSaturateAddU32(fv->data.fv_int.value, targetval);
+            FlowVarAddIntNoLock(p->flow, sfd->idx, val);
             ret = 1;
             goto end;
         }
 
         if (sfd->modifier == FLOWINT_MODIFIER_SUB) {
             SCLogDebug("Subtracting %u to %s", targetval, sfd->name);
-            FlowVarAddIntNoLock(p->flow, sfd->idx, fv->data.fv_int.value -
-                           targetval);
+            uint32_t val = SCSaturateSubU32(fv->data.fv_int.value, targetval);
+            FlowVarAddIntNoLock(p->flow, sfd->idx, val);
             ret = 1;
             goto end;
         }
@@ -1131,7 +1130,7 @@ static int DetectFlowintTestPacket01Real(void)
     FAIL_IF(UTHAppendSigs(de_ctx, sigs, 5) == 0);
 
     SCSigRegisterSignatureOrderingFuncs(de_ctx);
-    SCSigOrderSignatures(de_ctx);
+    FAIL_IF(SCSigOrderSignatures(de_ctx) != 0);
     SCSigSignatureOrderingModuleCleanup(de_ctx);
     SigGroupBuild(de_ctx);
     DetectEngineThreadCtxInit(&th_v,(void *) de_ctx,(void *) &det_ctx);
@@ -1207,7 +1206,7 @@ static int DetectFlowintTestPacket02Real(void)
     FAIL_IF(UTHAppendSigs(de_ctx, sigs, 5) == 0);
 
     SCSigRegisterSignatureOrderingFuncs(de_ctx);
-    SCSigOrderSignatures(de_ctx);
+    FAIL_IF(SCSigOrderSignatures(de_ctx) != 0);
     SCSigSignatureOrderingModuleCleanup(de_ctx);
     SigGroupBuild(de_ctx);
     DetectEngineThreadCtxInit(&th_v,(void *) de_ctx,(void *) &det_ctx);
@@ -1280,7 +1279,7 @@ static int DetectFlowintTestPacket03Real(void)
     FAIL_IF(UTHAppendSigs(de_ctx, sigs, 3) == 0);
 
     SCSigRegisterSignatureOrderingFuncs(de_ctx);
-    SCSigOrderSignatures(de_ctx);
+    FAIL_IF(SCSigOrderSignatures(de_ctx) != 0);
     SCSigSignatureOrderingModuleCleanup(de_ctx);
     SigGroupBuild(de_ctx);
     DetectEngineThreadCtxInit(&th_v,(void *) de_ctx,(void *) &det_ctx);

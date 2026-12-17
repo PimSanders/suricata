@@ -23,24 +23,13 @@
  */
 
 #include "suricata-common.h"
-#include "decode.h"
-#include "threads.h"
-#include "threadvars.h"
-#include "tm-threads.h"
 
 #include "detect.h"
 #include "detect-engine-port.h"
-#include "detect-engine-build.h"
-#include "detect-parse.h"
-#include "detect-engine.h"
 #include "detect-content.h"
 #include "detect-engine-mpm.h"
 #include "detect-engine-state.h"
 
-#include "util-print.h"
-#include "util-pool.h"
-#include "util-unittest.h"
-#include "util-unittest-helper.h"
 #include "util-validate.h"
 
 #include "flow.h"
@@ -48,13 +37,9 @@
 #include "flow-private.h"
 
 #include "stream-tcp-private.h"
-#include "stream-tcp-reassemble.h"
 #include "stream-tcp.h"
-#include "stream.h"
 
-#include "app-layer.h"
 #include "app-layer-protos.h"
-#include "app-layer-parser.h"
 #include "app-layer-detect-proto.h"
 #include "app-layer-expectation.h"
 
@@ -62,8 +47,10 @@
 #include "util-memcmp.h"
 #include "util-spm.h"
 #include "util-debug.h"
-
-#include "runmodes.h"
+#include "rust.h"
+#include "suricata.h"
+#include "util-mpm.h"
+#include "util-prefilter.h"
 
 typedef struct AppLayerProtoDetectProbingParserElement_ {
     AppProto alproto;
@@ -118,7 +105,6 @@ typedef struct AppLayerProtoDetectPMSignature_ {
 } AppLayerProtoDetectPMSignature;
 
 typedef struct AppLayerProtoDetectPMCtx_ {
-    uint16_t pp_max_len;
     uint16_t min_len;
     MpmCtx mpm_ctx;
 
@@ -195,21 +181,27 @@ static void AppLayerProtoDetectPEGetIpprotos(AppProto alproto,
 /** \internal
  *  \brief Handle SPM search for Signature
  *  \param buflen full size of the input buffer
- *  \param searchlen pattern matching portion of buffer */
+ *  \param searchlen pattern matching portion of buffer
+ *  \param pp_pending[out] set if the probing parser needs more data, or can't
+ *         run yet */
 static AppProto AppLayerProtoDetectPMMatchSignature(const AppLayerProtoDetectPMSignature *s,
         AppLayerProtoDetectThreadCtx *tctx, Flow *f, uint8_t flags, const uint8_t *buf,
-        uint32_t buflen, uint16_t searchlen, bool *rflow)
+        uint32_t buflen, uint16_t searchlen, bool *rflow, bool *pp_pending)
 {
     SCEnter();
 
     if (s->cd->offset > searchlen) {
         SCLogDebug("s->co->offset (%"PRIu16") > searchlen (%"PRIu16")",
                    s->cd->offset, searchlen);
+        if (s->PPFunc != NULL)
+            *pp_pending = true;
         SCReturnUInt(ALPROTO_UNKNOWN);
     }
     if (s->cd->depth > searchlen) {
         SCLogDebug("s->co->depth (%"PRIu16") > searchlen (%"PRIu16")",
                    s->cd->depth, searchlen);
+        if (s->PPFunc != NULL)
+            *pp_pending = true;
         SCReturnUInt(ALPROTO_UNKNOWN);
     }
 
@@ -240,6 +232,7 @@ static AppProto AppLayerProtoDetectPMMatchSignature(const AppLayerProtoDetectPMS
         if (s->pp_min_depth > buflen) {
             SCLogDebug("PP can't be run yet as pp_min_depth %u > buflen %u",
                     s->pp_min_depth, buflen);
+            *pp_pending = true;
             SCReturnInt(ALPROTO_UNKNOWN);
         }
 
@@ -259,6 +252,7 @@ static AppProto AppLayerProtoDetectPMMatchSignature(const AppLayerProtoDetectPMS
                 SCLogDebug("depth reached and answer inconclusive: fail");
                 SCReturnUInt(ALPROTO_FAILED);
             }
+            *pp_pending = true;
             SCReturnUInt(ALPROTO_UNKNOWN);
         }
     }
@@ -266,14 +260,18 @@ static AppProto AppLayerProtoDetectPMMatchSignature(const AppLayerProtoDetectPMS
 }
 
 /**
+ *  \param pp_pending[out] set if a probing parser needs more data
+ *  \retval >0 number of matching protocols
  *  \retval 0 no matches
  *  \retval -1 no matches, mpm depth reached
+ *  \retval -2 pattern matched but not confirmed, mpm depth reached
  */
 static inline int PMGetProtoInspect(AppLayerProtoDetectThreadCtx *tctx,
         AppLayerProtoDetectPMCtx *pm_ctx, MpmThreadCtx *mpm_tctx, Flow *f, const uint8_t *buf,
-        uint32_t buflen, uint8_t flags, AppProto *pm_results, bool *rflow)
+        uint32_t buflen, uint8_t flags, AppProto *pm_results, bool *rflow, bool *pp_pending)
 {
     int pm_matches = 0;
+    bool pp_match = false;
 
     // maxdepth is u16, so minimum is u16
     uint16_t searchlen = (uint16_t)MIN(buflen, pm_ctx->mpm_ctx.maxdepth);
@@ -299,8 +297,21 @@ static inline int PMGetProtoInspect(AppLayerProtoDetectThreadCtx *tctx,
     for (uint32_t cnt = 0; cnt < tctx->pmq.rule_id_array_cnt; cnt++) {
         const AppLayerProtoDetectPMSignature *s = pm_ctx->map[tctx->pmq.rule_id_array[cnt]];
         while (s != NULL) {
+            /* a match confirmed by a probing parser is more specific than a
+             * plain pattern match, e.g. a SIP OPTIONS request also matches
+             * the HTTP "OPTIONS " pattern */
+            if (pp_match && s->PPFunc == NULL) {
+                s = s->next;
+                continue;
+            }
             AppProto proto = AppLayerProtoDetectPMMatchSignature(
-                    s, tctx, f, flags, buf, buflen, searchlen, rflow);
+                    s, tctx, f, flags, buf, buflen, searchlen, rflow, pp_pending);
+            if (AppProtoIsValid(proto) && s->PPFunc != NULL && !pp_match) {
+                /* discard the plain pattern matches found so far */
+                pp_match = true;
+                pm_matches = 0;
+                memset(pm_results_bf, 0, sizeof(pm_results_bf));
+            }
 
             /* store each unique proto once */
             if (AppProtoIsValid(proto) &&
@@ -312,7 +323,17 @@ static inline int PMGetProtoInspect(AppLayerProtoDetectThreadCtx *tctx,
             s = s->next;
         }
     }
-    if (pm_matches == 0 && buflen >= pm_ctx->pp_max_len) {
+    /* a probing parser that needs more data may still confirm its protocol,
+     * so don't settle for a plain pattern match yet, unless no more data is
+     * coming: at the end of a stream, or for a datagram */
+    if ((flags & STREAM_EOF) || f->protomap != FLOW_PROTO_TCP) {
+        *pp_pending = false;
+    }
+    if (!pp_match && *pp_pending) {
+        pm_matches = 0;
+        *rflow = false;
+    }
+    if (pm_matches == 0 && !*pp_pending && buflen >= pm_ctx->mpm_ctx.maxdepth) {
         pm_matches = -2;
     }
     PmqReset(&tctx->pmq);
@@ -333,6 +354,7 @@ static AppProto AppLayerProtoDetectPMGetProto(AppLayerProtoDetectThreadCtx *tctx
     AppLayerProtoDetectPMCtx *pm_ctx;
     MpmThreadCtx *mpm_tctx;
     int m = -1;
+    bool pp_pending = false;
 
     if (f->protomap >= FLOW_PROTO_DEFAULT) {
         pm_results[0] = ALPROTO_FAILED;
@@ -347,17 +369,22 @@ static AppProto AppLayerProtoDetectPMGetProto(AppLayerProtoDetectThreadCtx *tctx
         mpm_tctx = &tctx->mpm_tctx[f->protomap][1];
     }
     if (likely(pm_ctx->mpm_ctx.pattern_cnt > 0)) {
-        m = PMGetProtoInspect(tctx, pm_ctx, mpm_tctx, f, buf, buflen, flags, pm_results, rflow);
+        m = PMGetProtoInspect(
+                tctx, pm_ctx, mpm_tctx, f, buf, buflen, flags, pm_results, rflow, &pp_pending);
     }
     /* pattern found, yay */
     if (m > 0) {
         FLOW_SET_PM_DONE(f, flags);
         SCReturnUInt((uint16_t)m);
 
-    /* handle non-found in non-midstream case */
+    } else if (pp_pending) {
+        /* a probing parser needs more data: wait for it, also in the
+         * midstream case, instead of trying the patterns of the other
+         * direction */
+        SCReturnUInt(0);
     } else if (!stream_config.midstream) {
-        /* we can give up if mpm gave no results and its search depth
-         * was reached. */
+        /* handle non-found in non-midstream case: we can give up if mpm
+         * gave no results and its search depth was reached. */
         if (m < 0) {
             FLOW_SET_PM_DONE(f, flags);
             SCReturnUInt(0);
@@ -379,9 +406,11 @@ static AppProto AppLayerProtoDetectPMGetProto(AppLayerProtoDetectThreadCtx *tctx
                    "*patterns for the other side");
 
         int om = -1;
+        /* pending state is reflected in om == 0 */
+        bool other_pp_pending = false;
         if (likely(pm_ctx->mpm_ctx.pattern_cnt > 0)) {
-            om = PMGetProtoInspect(
-                    tctx, pm_ctx, mpm_tctx, f, buf, buflen, flags, pm_results, rflow);
+            om = PMGetProtoInspect(tctx, pm_ctx, mpm_tctx, f, buf, buflen, flags, pm_results, rflow,
+                    &other_pp_pending);
         }
         /* found! */
         if (om > 0) {
@@ -1387,8 +1416,6 @@ static int AppLayerProtoDetectPMRegisterPattern(uint8_t ipproto, AppProto alprot
     else
         ctx_pm = (AppLayerProtoDetectPMCtx *)&ctx_ipp->ctx_pm[1];
 
-    if (pp_max_depth > ctx_pm->pp_max_len)
-        ctx_pm->pp_max_len = pp_max_depth;
     if (depth < ctx_pm->min_len)
         ctx_pm->min_len = depth;
 
@@ -1681,6 +1708,17 @@ int SCAppLayerProtoDetectPMRegisterPatternCI(uint8_t ipproto, AppProto alproto, 
     SCReturnInt(r);
 }
 
+bool SCAppLayerProtoDetectGetStreamDataSize(const Flow *f, uint8_t direction, uint32_t *size)
+{
+    TcpSession *ssn = (TcpSession *)f->protoctx;
+    if (f->proto != IPPROTO_TCP || ssn == NULL) {
+        return false;
+    }
+    TcpStream *stream = (direction & STREAM_TOSERVER) ? &ssn->client : &ssn->server;
+    *size = StreamDataAvailableForProtoDetect(stream);
+    return true;
+}
+
 /***** Setup/General Registration *****/
 
 int AppLayerProtoDetectSetup(void)
@@ -1884,7 +1922,14 @@ bool SCAppLayerRequestProtocolTLSUpgrade(Flow *f)
 void SCAppLayerForceProtocolChange(Flow *f, AppProto new_proto)
 {
     if (new_proto != f->alproto) {
-        f->alproto_orig = f->alproto;
+        if (!FlowChangeProto(f)) {
+            // may happen when changing protocol from http1 to http2, then doh2
+            // We need to keep the original alproto, as HTTP1 state was not freed yet
+            f->alproto_orig = f->alproto;
+        } else if (f->alproto == f->alproto_expect) {
+            // First change went as expected
+            f->alproto_expect = new_proto;
+        }
         f->alproto = new_proto;
         f->alproto_ts = f->alproto;
         f->alproto_tc = f->alproto;
@@ -1916,67 +1961,80 @@ int SCAppLayerProtoDetectConfProtoDetectionEnabledDefault(
 
     BUG_ON(ipproto == NULL || alproto == NULL);
 
-    int enabled = 1;
     char param[100];
-    SCConfNode *node;
+    SCConfNode *g_proto, *i_proto;
     int r;
+    bool g_enabled = false;
+    bool i_enabled = false;
 
     if (RunmodeIsUnittests())
-        goto enabled;
+        SCReturnInt(1);
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
     // so that fuzzig takes place for DNP3 and such
     default_enabled = true;
 #endif
 
-    r = snprintf(param, sizeof(param), "%s%s%s", "app-layer.protocols.",
-                 alproto, ".enabled");
+    r = snprintf(param, sizeof(param), "%s%s%s%s%s", "app-layer.protocols.", alproto, ".", ipproto,
+            ".enabled");
+    if (r < 0) {
+        FatalError("snprintf failure.");
+    } else if (r > (int)sizeof(param)) {
+        FatalError("buffer not big enough to write param.");
+    }
+    SCLogDebug("Looking for %s", param);
+
+    i_proto = SCConfGetNode(param);
+    if (i_proto && i_proto->val) {
+        if (SCConfValIsTrue(i_proto->val)) {
+            i_enabled = true;
+        } else if (SCConfValIsFalse(i_proto->val)) {
+            i_enabled = false;
+        } else if (strcasecmp(i_proto->val, "detection-only") == 0) {
+            i_enabled = true;
+        } else {
+            FatalError("Invalid value found for %s.", param);
+        }
+    }
+
+    r = snprintf(param, sizeof(param), "%s%s%s", "app-layer.protocols.", alproto, ".enabled");
     if (r < 0) {
         FatalError("snprintf failure.");
     } else if (r > (int)sizeof(param)) {
         FatalError("buffer not big enough to write param.");
     }
 
-    node = SCConfGetNode(param);
-    if (node == NULL) {
-        SCLogDebug("Entry for %s not found.", param);
-        r = snprintf(param, sizeof(param), "%s%s%s%s%s", "app-layer.protocols.",
-                     alproto, ".", ipproto, ".enabled");
-        if (r < 0) {
-            FatalError("snprintf failure.");
-        } else if (r > (int)sizeof(param)) {
-            FatalError("buffer not big enough to write param.");
-        }
-
-        node = SCConfGetNode(param);
-        if (node == NULL) {
-            SCLogDebug("Entry for %s not found.", param);
-            if (default_enabled) {
-                goto enabled;
-            } else {
-                goto disabled;
-            }
+    SCLogDebug("Looking for %s", param);
+    g_proto = SCConfGetNode(param);
+    if (g_proto && g_proto->val) {
+        if (SCConfValIsTrue(g_proto->val)) {
+            g_enabled = true;
+        } else if (SCConfValIsFalse(g_proto->val)) {
+            g_enabled = false;
+        } else if (strcasecmp(g_proto->val, "detection-only") == 0) {
+            g_enabled = true;
+        } else {
+            FatalError("Invalid value found for %s", param);
         }
     }
 
-    if (node->val) {
-        if (SCConfValIsTrue(node->val)) {
-            goto enabled;
-        } else if (SCConfValIsFalse(node->val)) {
-            goto disabled;
-        } else if (strcasecmp(node->val, "detection-only") == 0) {
-            goto enabled;
-        }
+    if ((i_proto && g_proto) && (i_enabled ^ g_enabled)) {
+        SCLogWarning("Inconsistent global (%s) and respective ipproto (%s) settings found for "
+                     "alproto %s and ipproto %s",
+                g_enabled ? "TRUE" : "FALSE", i_enabled ? "TRUE" : "FALSE", alproto, ipproto);
     }
 
-    /* Invalid or null value. */
-    SCLogError("Invalid value found for %s.", param);
-    exit(EXIT_FAILURE);
+    if (i_proto) {
+        SCReturnInt(i_enabled);
+    }
+    if (g_proto) {
+        SCReturnInt(g_enabled);
+    }
+    if (!default_enabled) {
+        SCReturnInt(0);
+    }
 
- disabled:
-    enabled = 0;
- enabled:
-    SCReturnInt(enabled);
+    SCReturnInt(1);
 }
 
 int SCAppLayerProtoDetectConfProtoDetectionEnabled(const char *ipproto, const char *alproto)
@@ -2019,7 +2077,7 @@ AppLayerProtoDetectThreadCtx *AppLayerProtoDetectGetCtxThread(void)
         for (j = 0; j < 2; j++) {
             mpm_ctx = &alpd_ctx.ctx_ipp[i].ctx_pm[j].mpm_ctx;
             mpm_tctx = &alpd_tctx->mpm_tctx[i][j];
-            MpmInitThreadCtx(mpm_tctx, mpm_ctx->mpm_type);
+            MpmInitThreadCtx(mpm_tctx, mpm_ctx, mpm_ctx->mpm_type);
         }
     }
 
@@ -2171,6 +2229,13 @@ void AppLayerRegisterExpectationProto(uint8_t proto, AppProto alproto)
 
 #include "app-layer-htp.h"
 #include "detect-engine-alert.h"
+#include "app-layer-parser.h"
+#include "counters.h"
+#include "decode.h"
+#include "detect-engine-build.h"
+#include "detect-parse.h"
+#include "detect-engine.h"
+#include "util-unittest-helper.h"
 
 static AppLayerProtoDetectCtx alpd_ctx_ut;
 
@@ -3545,6 +3610,200 @@ static int AppLayerProtoDetectTest19(void)
      return result;
 }
 
+/** \brief probing parser for test 20, deciding on the first URI byte */
+static AppProto AppLayerProtoDetectTest20ProbingParser(
+        const Flow *f, uint8_t flags, const uint8_t *input, uint32_t input_len, uint8_t *rdir)
+{
+    if (input_len < 9)
+        return ALPROTO_UNKNOWN;
+    return input[8] == 's' ? ALPROTO_SIP : ALPROTO_FAILED;
+}
+
+/**
+ * \test a pattern match confirmed by a probing parser takes precedence over a
+ *       plain pattern match, which waits while the probing parser can't decide
+ */
+static int AppLayerProtoDetectTest20(void)
+{
+    AppLayerProtoDetectUnittestCtxBackup();
+    AppLayerProtoDetectSetup();
+
+    uint8_t l7data_sip[] = "OPTIONS sip:a@b SIP/2.0\r\n";
+    uint8_t l7data_http[] = "OPTIONS / HTTP/1.1\r\n";
+    AppProto pm_results[g_alproto_max];
+    memset(pm_results, 0, sizeof(pm_results));
+    Flow f;
+    memset(&f, 0x00, sizeof(f));
+    f.protomap = FlowGetProtoMapping(IPPROTO_TCP);
+
+    SCAppLayerProtoDetectPMRegisterPatternCI(
+            IPPROTO_TCP, ALPROTO_HTTP1, "OPTIONS|20|", 8, 0, STREAM_TOSERVER);
+    SCAppLayerProtoDetectPMRegisterPatternCSwPP(IPPROTO_TCP, ALPROTO_SIP, "OPTIONS", 7, 0,
+            STREAM_TOSERVER, AppLayerProtoDetectTest20ProbingParser, 0, 64);
+
+    AppLayerProtoDetectPrepareState();
+    AppLayerProtoDetectThreadCtx *alpd_tctx = AppLayerProtoDetectGetCtxThread();
+    FAIL_IF_NULL(alpd_tctx);
+
+    /* the probing parser can't decide yet: don't settle for the plain pattern */
+    bool rdir = false;
+    uint32_t cnt = AppLayerProtoDetectPMGetProto(
+            alpd_tctx, &f, l7data_sip, 8, STREAM_TOSERVER, pm_results, &rdir);
+    FAIL_IF(cnt != 0);
+    FAIL_IF(FLOW_IS_PM_DONE(&f, STREAM_TOSERVER));
+
+    /* no more data is coming: settle for the plain pattern */
+    cnt = AppLayerProtoDetectPMGetProto(
+            alpd_tctx, &f, l7data_sip, 8, STREAM_TOSERVER | STREAM_EOF, pm_results, &rdir);
+    FAIL_IF(cnt != 1);
+    FAIL_IF(pm_results[0] != ALPROTO_HTTP1);
+    FAIL_IF(!FLOW_IS_PM_DONE(&f, STREAM_TOSERVER));
+    FLOW_RESET_PM_DONE(&f, STREAM_TOSERVER);
+
+    /* both patterns match, the probing parser confirmed its protocol */
+    cnt = AppLayerProtoDetectPMGetProto(
+            alpd_tctx, &f, l7data_sip, sizeof(l7data_sip) - 1, STREAM_TOSERVER, pm_results, &rdir);
+    FAIL_IF(cnt != 1);
+    FAIL_IF(pm_results[0] != ALPROTO_SIP);
+    FAIL_IF(rdir);
+
+    /* the probing parser rejected the data */
+    memset(&f, 0x00, sizeof(f));
+    f.protomap = FlowGetProtoMapping(IPPROTO_TCP);
+    cnt = AppLayerProtoDetectPMGetProto(alpd_tctx, &f, l7data_http, sizeof(l7data_http) - 1,
+            STREAM_TOSERVER, pm_results, &rdir);
+    FAIL_IF(cnt != 1);
+    FAIL_IF(pm_results[0] != ALPROTO_HTTP1);
+    FAIL_IF(rdir);
+
+    AppLayerProtoDetectDestroyCtxThread(alpd_tctx);
+    AppLayerProtoDetectDeSetup();
+    AppLayerProtoDetectUnittestCtxRestore();
+    PASS;
+}
+
+/**
+ * \test in midstream mode, the patterns of the other direction are not tried
+ *       while a probing parser needs more data
+ */
+static int AppLayerProtoDetectTest21(void)
+{
+    AppLayerProtoDetectUnittestCtxBackup();
+    AppLayerProtoDetectSetup();
+
+    uint8_t l7data[] = "OPTIONS ";
+    AppProto pm_results[g_alproto_max];
+    memset(pm_results, 0, sizeof(pm_results));
+    Flow f;
+    memset(&f, 0x00, sizeof(f));
+    f.protomap = FlowGetProtoMapping(IPPROTO_TCP);
+
+    SCAppLayerProtoDetectPMRegisterPatternCSwPP(IPPROTO_TCP, ALPROTO_SIP, "OPTIONS", 7, 0,
+            STREAM_TOSERVER, AppLayerProtoDetectTest20ProbingParser, 0, 64);
+    SCAppLayerProtoDetectPMRegisterPatternCI(
+            IPPROTO_TCP, ALPROTO_HTTP1, "OPTIONS|20|", 8, 0, STREAM_TOCLIENT);
+
+    AppLayerProtoDetectPrepareState();
+    AppLayerProtoDetectThreadCtx *alpd_tctx = AppLayerProtoDetectGetCtxThread();
+    FAIL_IF_NULL(alpd_tctx);
+
+    bool midstream = stream_config.midstream;
+    stream_config.midstream = true;
+    bool rdir = false;
+    uint32_t cnt = AppLayerProtoDetectPMGetProto(
+            alpd_tctx, &f, l7data, sizeof(l7data) - 1, STREAM_TOSERVER, pm_results, &rdir);
+    stream_config.midstream = midstream;
+    FAIL_IF(cnt != 0);
+    FAIL_IF(rdir);
+    FAIL_IF(FLOW_IS_PM_DONE(&f, STREAM_TOSERVER));
+
+    AppLayerProtoDetectDestroyCtxThread(alpd_tctx);
+    AppLayerProtoDetectDeSetup();
+    AppLayerProtoDetectUnittestCtxRestore();
+    PASS;
+}
+
+/**
+ * \test a probing parser whose pattern depth is not reached yet holds back
+ *       a plain pattern match
+ */
+static int AppLayerProtoDetectTest22(void)
+{
+    AppLayerProtoDetectUnittestCtxBackup();
+    AppLayerProtoDetectSetup();
+
+    uint8_t l7data[] = "OPTIONS sip:";
+    AppProto pm_results[g_alproto_max];
+    memset(pm_results, 0, sizeof(pm_results));
+    Flow f;
+    memset(&f, 0x00, sizeof(f));
+    f.protomap = FlowGetProtoMapping(IPPROTO_TCP);
+
+    SCAppLayerProtoDetectPMRegisterPatternCI(
+            IPPROTO_TCP, ALPROTO_HTTP1, "OPTIONS|20|", 8, 0, STREAM_TOSERVER);
+    SCAppLayerProtoDetectPMRegisterPatternCSwPP(IPPROTO_TCP, ALPROTO_SIP, "OPTIONS", 12, 0,
+            STREAM_TOSERVER, AppLayerProtoDetectTest20ProbingParser, 0, 64);
+
+    AppLayerProtoDetectPrepareState();
+    AppLayerProtoDetectThreadCtx *alpd_tctx = AppLayerProtoDetectGetCtxThread();
+    FAIL_IF_NULL(alpd_tctx);
+
+    /* the SIP pattern is found but its depth is not reached yet */
+    bool rdir = false;
+    uint32_t cnt = AppLayerProtoDetectPMGetProto(
+            alpd_tctx, &f, l7data, sizeof(l7data) - 2, STREAM_TOSERVER, pm_results, &rdir);
+    FAIL_IF(cnt != 0);
+    FAIL_IF(FLOW_IS_PM_DONE(&f, STREAM_TOSERVER));
+
+    cnt = AppLayerProtoDetectPMGetProto(
+            alpd_tctx, &f, l7data, sizeof(l7data) - 1, STREAM_TOSERVER, pm_results, &rdir);
+    FAIL_IF(cnt != 1);
+    FAIL_IF(pm_results[0] != ALPROTO_SIP);
+
+    AppLayerProtoDetectDestroyCtxThread(alpd_tctx);
+    AppLayerProtoDetectDeSetup();
+    AppLayerProtoDetectUnittestCtxRestore();
+    PASS;
+}
+
+/**
+ * \test a datagram is all the data there is: a probing parser needing more
+ *       data doesn't hold back a plain pattern match
+ */
+static int AppLayerProtoDetectTest23(void)
+{
+    AppLayerProtoDetectUnittestCtxBackup();
+    AppLayerProtoDetectSetup();
+
+    uint8_t l7data[] = "OPTIONS ";
+    AppProto pm_results[g_alproto_max];
+    memset(pm_results, 0, sizeof(pm_results));
+    Flow f;
+    memset(&f, 0x00, sizeof(f));
+    f.protomap = FlowGetProtoMapping(IPPROTO_UDP);
+
+    SCAppLayerProtoDetectPMRegisterPatternCI(
+            IPPROTO_UDP, ALPROTO_HTTP1, "OPTIONS|20|", 8, 0, STREAM_TOSERVER);
+    SCAppLayerProtoDetectPMRegisterPatternCSwPP(IPPROTO_UDP, ALPROTO_SIP, "OPTIONS", 7, 0,
+            STREAM_TOSERVER, AppLayerProtoDetectTest20ProbingParser, 0, 64);
+
+    AppLayerProtoDetectPrepareState();
+    AppLayerProtoDetectThreadCtx *alpd_tctx = AppLayerProtoDetectGetCtxThread();
+    FAIL_IF_NULL(alpd_tctx);
+
+    bool rdir = false;
+    uint32_t cnt = AppLayerProtoDetectPMGetProto(
+            alpd_tctx, &f, l7data, sizeof(l7data) - 1, STREAM_TOSERVER, pm_results, &rdir);
+    FAIL_IF(cnt != 1);
+    FAIL_IF(pm_results[0] != ALPROTO_HTTP1);
+    FAIL_IF(!FLOW_IS_PM_DONE(&f, STREAM_TOSERVER));
+
+    AppLayerProtoDetectDestroyCtxThread(alpd_tctx);
+    AppLayerProtoDetectDeSetup();
+    AppLayerProtoDetectUnittestCtxRestore();
+    PASS;
+}
+
 void AppLayerProtoDetectUnittestsRegister(void)
 {
     SCEnter();
@@ -3568,6 +3827,10 @@ void AppLayerProtoDetectUnittestsRegister(void)
     UtRegisterTest("AppLayerProtoDetectTest17", AppLayerProtoDetectTest17);
     UtRegisterTest("AppLayerProtoDetectTest18", AppLayerProtoDetectTest18);
     UtRegisterTest("AppLayerProtoDetectTest19", AppLayerProtoDetectTest19);
+    UtRegisterTest("AppLayerProtoDetectTest20", AppLayerProtoDetectTest20);
+    UtRegisterTest("AppLayerProtoDetectTest21", AppLayerProtoDetectTest21);
+    UtRegisterTest("AppLayerProtoDetectTest22", AppLayerProtoDetectTest22);
+    UtRegisterTest("AppLayerProtoDetectTest23", AppLayerProtoDetectTest23);
 
     SCReturn;
 }

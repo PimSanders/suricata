@@ -22,7 +22,7 @@ use super::range;
 
 use super::range::{SCHTPFileCloseHandleRange, SCHttpRangeFreeBlock};
 use crate::applayer::{self, *};
-use crate::conf::conf_get;
+use crate::conf::{conf_get, get_memval};
 use crate::core::*;
 use crate::direction::Direction;
 use crate::dns::dns::DnsVariant;
@@ -35,15 +35,18 @@ use crate::dns::dns::{dns_parse_request, dns_parse_response, DNSTransaction};
 
 use nom7::Err;
 use std;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fmt;
 use std::io;
+use std::rc::Rc;
+use suricata_sys::sys::AppProtoEnum::ALPROTO_HTTP1;
 use suricata_sys::sys::{
     AppLayerParserState, AppProto, HttpRangeContainerBlock, SCAppLayerForceProtocolChange,
-    SCAppLayerParserConfParserEnabled, SCAppLayerParserRegisterLogger,
-    SCAppLayerProtoDetectConfProtoDetectionEnabled, SCFileFlowFlagsToFlags,
-    SCHTTP2MimicHttp1Request,
+    SCAppLayerParserConfParserEnabled, SCAppLayerParserRegisterGetTxSubStateFuncs,
+    SCAppLayerParserRegisterLogger, SCAppLayerProtoDetectConfProtoDetectionEnabled,
+    SCFileFlowFlagsToFlags, SCHTTP2MimicHttp1Request,
 };
 
 static mut ALPROTO_HTTP2: AppProto = ALPROTO_UNKNOWN;
@@ -52,6 +55,8 @@ static mut ALPROTO_DOH2: AppProto = ALPROTO_UNKNOWN;
 const HTTP2_DEFAULT_MAX_FRAME_SIZE: u32 = 16384;
 const HTTP2_MAX_HANDLED_FRAME_SIZE: usize = 65536;
 const HTTP2_MIN_HANDLED_FRAME_SIZE: usize = 256;
+const HTTP2_MAX_REPEATED_HEADERS_SIZE: usize = 4096;
+const HTTP2_MAX_REPEATED_HEADER_NAME_LEN: usize = 32;
 
 pub static mut SURICATA_HTTP2_FILE_CONFIG: Option<&'static SuricataFileContext> = None;
 
@@ -78,7 +83,17 @@ const HTTP2_FRAME_WINDOWUPDATE_LEN: usize = 4;
 pub static mut HTTP2_MAX_TABLESIZE: u32 = 65536; // 0x10000
                                                  // maximum size of reassembly for header + continuation
 static mut HTTP2_MAX_REASS: usize = 102400;
-static mut HTTP2_MAX_STREAMS: usize = 4096; // 0x1000
+static mut HTTP2_MAX_STREAMS: usize = 256; // 0x100
+static mut HTTP2_MAX_FRAMES: usize = 65536;
+pub(super) static mut HTTP2_COMPRESSION_BOMB_LIMIT: u64 = 1_048_576;
+pub static mut HTTP2_MAX_HEADER_COUNT: usize = 1024;
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialOrd, PartialEq, Eq, Debug)]
+pub enum HTTP2TxType {
+    HTTP2TxTypeStream = 1,
+    HTTP2TxTypeGlobal = 2,
+}
 
 #[derive(AppLayerFrameType)]
 pub enum Http2FrameType {
@@ -124,20 +139,22 @@ pub enum HTTP2FrameTypeData {
 }
 
 #[repr(u8)]
-#[derive(Copy, Clone, PartialOrd, PartialEq, Eq, Debug)]
-pub enum HTTP2TransactionState {
-    HTTP2StateIdle = 0,
-    HTTP2StateOpen = 1,
-    HTTP2StateReserved = 2,
-    HTTP2StateDataClient = 3,
-    HTTP2StateHalfClosedClient = 4,
-    HTTP2StateDataServer = 5,
-    HTTP2StateHalfClosedServer = 6,
-    HTTP2StateClosed = 7,
-    //not a RFC-defined state, used for stream 0 frames applying to the global connection
-    HTTP2StateGlobal = 8,
-    //not a RFC-defined state, dropping this old tx because we have too many
-    HTTP2StateTodrop = 9,
+#[derive(AppLayerState, Copy, Clone, PartialOrd, PartialEq, Eq, Debug)]
+#[suricata(alstate_strip_prefix = "HTTP2Prog")]
+pub enum HTTP2TxProgress {
+    HTTP2ProgStarted = 0,
+    HTTP2ProgHeaders = 1,
+    HTTP2ProgData = 2,
+    HTTP2ProgClosed = 3,
+    HTTP2ProgComplete = 4, // complete is a pseudo state set only when both sides are closed
+}
+
+#[repr(u8)]
+#[derive(AppLayerState, Copy, Clone, PartialOrd, PartialEq, Eq, Debug)]
+#[suricata(alstate_strip_prefix = "HTTP2ProgGlobal")]
+pub enum HTTP2TxGlobalProgress {
+    HTTP2ProgGlobalStarted = 0,
+    HTTP2ProgGlobalComplete = 1,
 }
 
 #[derive(Debug)]
@@ -160,11 +177,131 @@ pub struct DohHttp2Tx {
 }
 
 #[derive(Debug)]
+pub struct HTTP2StreamProgress {
+    pub progress_ts: HTTP2TxProgress,
+    pub progress_tc: HTTP2TxProgress,
+}
+
+impl HTTP2StreamProgress {
+    fn init() -> Self {
+        Self {
+            progress_ts: HTTP2TxProgress::HTTP2ProgStarted,
+            progress_tc: HTTP2TxProgress::HTTP2ProgStarted,
+        }
+    }
+    fn complete() -> Self {
+        Self {
+            progress_ts: HTTP2TxProgress::HTTP2ProgComplete,
+            progress_tc: HTTP2TxProgress::HTTP2ProgComplete,
+        }
+    }
+    fn is_complete(&self) -> bool {
+        self.progress_ts >= HTTP2TxProgress::HTTP2ProgComplete
+            && self.progress_tc >= HTTP2TxProgress::HTTP2ProgComplete
+    }
+    fn is_complete_for_direction(&self, direction: u8) -> bool {
+        if direction & Direction::ToServer as u8 != 0 {
+            self.progress_ts >= HTTP2TxProgress::HTTP2ProgComplete
+        } else {
+            self.progress_tc >= HTTP2TxProgress::HTTP2ProgComplete
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct HTTP2GlobalProgress {
+    pub progress_ts: HTTP2TxGlobalProgress,
+    pub progress_tc: HTTP2TxGlobalProgress,
+}
+
+impl HTTP2GlobalProgress {
+    fn _init() -> Self {
+        Self {
+            progress_ts: HTTP2TxGlobalProgress::HTTP2ProgGlobalStarted,
+            progress_tc: HTTP2TxGlobalProgress::HTTP2ProgGlobalStarted,
+        }
+    }
+    fn complete() -> Self {
+        Self {
+            progress_ts: HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete,
+            progress_tc: HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete,
+        }
+    }
+    fn is_complete(&self) -> bool {
+        self.progress_ts >= HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete
+            && self.progress_tc >= HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete
+    }
+    fn is_complete_for_direction(&self, direction: u8) -> bool {
+        if direction & Direction::ToServer as u8 != 0 {
+            self.progress_ts >= HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete
+        } else {
+            self.progress_tc >= HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum HTTP2Progress {
+    STREAM(HTTP2StreamProgress),
+    GLOBAL(HTTP2GlobalProgress),
+}
+
+impl HTTP2Progress {
+    fn get(&self, direction: u8) -> i32 {
+        if let HTTP2Progress::STREAM(ref s) = self {
+            if direction == STREAM_TOSERVER {
+                return s.progress_ts as i32;
+            } else {
+                return s.progress_tc as i32;
+            }
+        } else if let HTTP2Progress::GLOBAL(ref g) = self {
+            if direction == STREAM_TOSERVER {
+                return g.progress_ts as i32;
+            } else {
+                return g.progress_tc as i32;
+            }
+        }
+        0
+    }
+
+    fn is_complete(&self) -> bool {
+        let complete = if let HTTP2Progress::STREAM(ref s) = self {
+            s.is_complete()
+        } else if let HTTP2Progress::GLOBAL(ref g) = self {
+            g.is_complete()
+        } else {
+            false
+        };
+        complete
+    }
+
+    pub fn is_complete_for_direction(&self, direction: u8) -> bool {
+        let complete = if let HTTP2Progress::STREAM(ref s) = self {
+            s.is_complete_for_direction(direction)
+        } else if let HTTP2Progress::GLOBAL(ref g) = self {
+            g.is_complete_for_direction(direction)
+        } else {
+            false
+        };
+        complete
+    }
+}
+
+#[derive(Debug)]
 pub struct HTTP2Transaction {
     tx_id: u64,
     pub stream_id: u32,
-    pub state: HTTP2TransactionState,
+    pub progress: HTTP2Progress,
+    to_drop: bool,
     child_stream_id: u32,
+
+    // keep these to raise AuthorityHostMismatch
+    // in case these headers come in 2 different frames
+    last_authority: Rc<Vec<u8>>,
+    last_host: Rc<Vec<u8>>,
+
+    nb_headers_tc: usize,
+    nb_headers_ts: usize,
 
     pub frames_tc: Vec<HTTP2Frame>,
     pub frames_ts: Vec<HTTP2Frame>,
@@ -175,12 +312,6 @@ pub struct HTTP2Transaction {
     pub tx_data: AppLayerTxData,
     pub ft_tc: FileTransferTracker,
     pub ft_ts: FileTransferTracker,
-
-    //temporary escaped header for detection
-    //must be attached to transaction for memory management (be freed at the right time)
-    pub escaped: Vec<Vec<u8>>,
-    pub req_line: Vec<u8>,
-    pub resp_line: Vec<u8>,
 
     pub doh: Option<DohHttp2Tx>,
 }
@@ -203,22 +334,25 @@ impl HTTP2Transaction {
             tx_id: 0,
             stream_id: 0,
             child_stream_id: 0,
-            state: HTTP2TransactionState::HTTP2StateIdle,
+            progress: HTTP2Progress::STREAM(HTTP2StreamProgress::init()),
+            to_drop: false,
             frames_tc: Vec::new(),
             frames_ts: Vec::new(),
+            last_authority: Rc::new(Vec::new()),
+            last_host: Rc::new(Vec::new()),
+            nb_headers_tc: 0,
+            nb_headers_ts: 0,
             decoder: decompression::HTTP2Decoder::new(),
             file_range: std::ptr::null_mut(),
             tx_data: AppLayerTxData::new(),
             ft_tc: FileTransferTracker::new(),
             ft_ts: FileTransferTracker::new(),
-            escaped: Vec::with_capacity(16),
-            req_line: Vec::new(),
-            resp_line: Vec::new(),
             doh: None,
         }
     }
 
     pub fn free(&mut self) {
+        SCLogDebug!("free: tx_id {} stream_id {}", self.tx_id, self.stream_id);
         if !self.file_range.is_null() {
             if let Some(sfcm) = unsafe { SURICATA_HTTP2_FILE_CONFIG } {
                 //TODO get a file container instead of NULL
@@ -243,22 +377,40 @@ impl HTTP2Transaction {
     }
 
     fn handle_headers(
-        &mut self, blocks: &[parser::HTTP2FrameHeaderBlock], dir: Direction,
+        &mut self, blocks: &mut Vec<parser::HTTP2FrameHeaderBlock>, dir: Direction,
     ) -> Option<Vec<u8>> {
-        let mut authority = None;
+        let mut authority: Option<Rc<Vec<u8>>> = None;
         let mut path = None;
         let mut doh = false;
-        let mut host = None;
+        let mut host: Option<Rc<Vec<u8>>> = None;
+        let mut already_checked_hosts = HashSet::<usize>::new();
+        let mut already_checked_auth = HashSet::<usize>::new();
+        let nb_headers = if dir == Direction::ToClient {
+            &mut self.nb_headers_tc
+        } else {
+            &mut self.nb_headers_ts
+        };
+        let too_many_headers = blocks.len() + *nb_headers > unsafe { HTTP2_MAX_HEADER_COUNT }
+            && *nb_headers <= unsafe { HTTP2_MAX_HEADER_COUNT };
+        let to_keep = unsafe { HTTP2_MAX_HEADER_COUNT }.saturating_sub(*nb_headers);
+        *nb_headers += blocks.len();
+        if too_many_headers {
+            self.set_event(HTTP2Event::TooManyHeaders);
+        }
+        if to_keep < blocks.len() {
+            blocks.truncate(to_keep);
+            blocks.shrink_to_fit();
+        }
         for block in blocks {
-            if block.name.as_ref() == b"content-encoding" {
-                self.decoder.http2_encoding_fromvec(&block.value, dir);
-            } else if block.name.as_ref() == b"accept" {
+            if block.name() == b"content-encoding" {
+                self.decoder.http2_encoding_fromvec(block.value(), dir);
+            } else if block.name() == b"accept" {
                 //TODO? faster pattern matching
-                if block.value.as_ref() == b"application/dns-message" {
+                if block.value() == b"application/dns-message" {
                     doh = true;
                 }
-            } else if block.name.as_ref() == b"content-type" {
-                if block.value.as_ref() == b"application/dns-message" {
+            } else if block.name() == b"content-type" {
+                if block.value() == b"application/dns-message" {
                     if let Some(doh) = &mut self.doh {
                         doh.is_doh_data[dir.index()] = true;
                     } else {
@@ -267,28 +419,80 @@ impl HTTP2Transaction {
                         self.doh = Some(doh);
                     }
                 }
-            } else if block.name.as_ref() == b":path" {
-                path = Some(&block.value);
-            } else if block.name.eq_ignore_ascii_case(b":authority") {
-                authority = Some(&block.value);
-                if block.value.contains(&b'@') {
+            } else if block.name() == b":path" {
+                path = Some(block.value());
+            } else if block.name().eq_ignore_ascii_case(b":authority") && dir == Direction::ToServer
+            {
+                if let Some(ref a) = authority {
+                    if let Some(value) = block.dynamic_value() {
+                        if Rc::strong_count(value) > 1
+                            && !already_checked_auth.insert(Rc::as_ptr(value) as usize)
+                        {
+                            continue;
+                        }
+                    }
+                    if !a.eq_ignore_ascii_case(block.value()) {
+                        self.set_event(HTTP2Event::DifferentAuthorities);
+                    }
+                }
+                authority = Some(
+                    block
+                        .dynamic_value()
+                        .cloned()
+                        .unwrap_or_else(|| Rc::new(block.value().to_vec())),
+                );
+                if block.value().contains(&b'@') {
                     // it is forbidden by RFC 9113 to have userinfo in this field
                     // when in HTTP1 we can have user:password@domain.com
                     self.set_event(HTTP2Event::UserinfoInUri);
                 }
-            } else if block.name.eq_ignore_ascii_case(b"host") {
-                host = Some(&block.value);
+            } else if block.name().eq_ignore_ascii_case(b"host") && dir == Direction::ToServer {
+                if let Some(ref h) = host {
+                    if let Some(value) = block.dynamic_value() {
+                        if Rc::strong_count(value) > 1
+                            && !already_checked_hosts.insert(Rc::as_ptr(value) as usize)
+                        {
+                            continue;
+                        }
+                    }
+                    if !h.eq_ignore_ascii_case(block.value()) {
+                        self.set_event(HTTP2Event::DifferentHosts);
+                    }
+                }
+                host = Some(
+                    block
+                        .dynamic_value()
+                        .cloned()
+                        .unwrap_or_else(|| Rc::new(block.value().to_vec())),
+                );
             }
         }
-        if let Some(a) = authority {
-            if let Some(h) = host {
+        if let Some(ref a) = authority {
+            if let Some(ref h) = host {
                 if !a.eq_ignore_ascii_case(h) {
-                    // The event is triggered only if both headers
-                    // are in the same frame to avoid excessive
-                    // complexity at runtime.
                     self.set_event(HTTP2Event::AuthorityHostMismatch);
                 }
+            } else if !self.last_host.is_empty() && !a.eq_ignore_ascii_case(&self.last_host) {
+                self.set_event(HTTP2Event::AuthorityHostMismatch);
             }
+        }
+        if let Some(ref h) = host {
+            if authority.is_none()
+                && !self.last_authority.is_empty()
+                && !h.eq_ignore_ascii_case(&self.last_authority)
+            {
+                self.set_event(HTTP2Event::AuthorityHostMismatch);
+            }
+            if !self.last_host.is_empty() && !h.eq_ignore_ascii_case(&self.last_host) {
+                self.set_event(HTTP2Event::DifferentHosts);
+            }
+            self.last_host = h.clone();
+        }
+        if let Some(a) = authority {
+            if !self.last_authority.is_empty() && !a.eq_ignore_ascii_case(&self.last_authority) {
+                self.set_event(HTTP2Event::DifferentAuthorities);
+            }
+            self.last_authority = a.clone();
         }
         if doh && unsafe { ALPROTO_DOH2 } != ALPROTO_UNKNOWN {
             if let Some(p) = path {
@@ -318,7 +522,7 @@ impl HTTP2Transaction {
                 // we are now sure that new_chunk will open a file
                 // even if it may close it right afterwards
                 self.tx_data.incr_files_opened();
-                if let Ok(value) = detect::http2_frames_get_header_value_vec(
+                if let Ok(value) = detect::http2_frames_get_header_first_value(
                     self,
                     Direction::ToClient,
                     "content-range",
@@ -398,7 +602,7 @@ impl HTTP2Transaction {
     }
 
     fn handle_frame(
-        &mut self, header: &parser::HTTP2FrameHeader, data: &HTTP2FrameTypeData, dir: Direction,
+        &mut self, header: &parser::HTTP2FrameHeader, data: &mut HTTP2FrameTypeData, dir: Direction,
     ) -> Option<Vec<u8>> {
         //handle child_stream_id changes
         let mut r = None;
@@ -409,9 +613,13 @@ impl HTTP2Transaction {
                     if header.flags & parser::HTTP2_FLAG_HEADER_END_HEADERS == 0 {
                         self.child_stream_id = hs.stream_id;
                     }
-                    self.state = HTTP2TransactionState::HTTP2StateReserved;
+                    if let HTTP2Progress::STREAM(ref mut stream_tx) = self.progress {
+                        if stream_tx.progress_tc < HTTP2TxProgress::HTTP2ProgHeaders {
+                            stream_tx.progress_tc = HTTP2TxProgress::HTTP2ProgHeaders;
+                        }
+                    }
                 }
-                r = self.handle_headers(&hs.blocks, dir);
+                r = self.handle_headers(&mut hs.blocks, dir);
             }
             HTTP2FrameTypeData::CONTINUATION(hs) => {
                 if dir == Direction::ToClient
@@ -419,58 +627,73 @@ impl HTTP2Transaction {
                 {
                     self.child_stream_id = 0;
                 }
-                r = self.handle_headers(&hs.blocks, dir);
+                r = self.handle_headers(&mut hs.blocks, dir);
             }
             HTTP2FrameTypeData::HEADERS(hs) => {
                 if dir == Direction::ToClient {
                     self.child_stream_id = 0;
                 }
-                r = self.handle_headers(&hs.blocks, dir);
+                r = self.handle_headers(&mut hs.blocks, dir);
             }
             HTTP2FrameTypeData::RSTSTREAM(_) => {
                 self.child_stream_id = 0;
             }
             _ => {}
         }
-        //handle closing state changes
-        match data {
-            HTTP2FrameTypeData::HEADERS(_) | HTTP2FrameTypeData::DATA => {
-                if header.flags & parser::HTTP2_FLAG_HEADER_EOS != 0 {
-                    match self.state {
-                        HTTP2TransactionState::HTTP2StateHalfClosedClient
-                        | HTTP2TransactionState::HTTP2StateDataServer => {
-                            if dir == Direction::ToClient {
-                                self.state = HTTP2TransactionState::HTTP2StateClosed;
-                            }
+        if let HTTP2Progress::STREAM(ref mut stream_tx) = self.progress {
+            //handle closing state changes
+            let state = if dir == Direction::ToServer {
+                &mut stream_tx.progress_ts
+            } else {
+                &mut stream_tx.progress_tc
+            };
+            match data {
+                HTTP2FrameTypeData::CONTINUATION(c) => {
+                    if c.end_stream && *state < HTTP2TxProgress::HTTP2ProgClosed {
+                        *state = HTTP2TxProgress::HTTP2ProgClosed;
+                        if stream_tx.progress_ts == HTTP2TxProgress::HTTP2ProgClosed
+                            && stream_tx.progress_tc == HTTP2TxProgress::HTTP2ProgClosed
+                        {
+                            stream_tx.progress_ts = HTTP2TxProgress::HTTP2ProgComplete;
+                            stream_tx.progress_tc = HTTP2TxProgress::HTTP2ProgComplete;
                         }
-                        HTTP2TransactionState::HTTP2StateHalfClosedServer => {
-                            if dir == Direction::ToServer {
-                                self.state = HTTP2TransactionState::HTTP2StateClosed;
-                            }
-                        }
-                        // do not revert back to a half closed state
-                        HTTP2TransactionState::HTTP2StateClosed => {}
-                        HTTP2TransactionState::HTTP2StateGlobal => {}
-                        _ => {
-                            if dir == Direction::ToClient {
-                                self.state = HTTP2TransactionState::HTTP2StateHalfClosedServer;
-                            } else {
-                                self.state = HTTP2TransactionState::HTTP2StateHalfClosedClient;
-                            }
-                        }
-                    }
-                } else if header.ftype == parser::HTTP2FrameType::Data as u8 {
-                    //not end of stream
-                    if dir == Direction::ToServer {
-                        if self.state < HTTP2TransactionState::HTTP2StateDataClient {
-                            self.state = HTTP2TransactionState::HTTP2StateDataClient;
-                        }
-                    } else if self.state < HTTP2TransactionState::HTTP2StateDataServer {
-                        self.state = HTTP2TransactionState::HTTP2StateDataServer;
                     }
                 }
+                HTTP2FrameTypeData::HEADERS(_) => {
+                    if header.flags & parser::HTTP2_FLAG_HEADER_EOS != 0
+                        && header.flags & parser::HTTP2_FLAG_HEADER_END_HEADERS != 0
+                    {
+                        if *state < HTTP2TxProgress::HTTP2ProgClosed {
+                            *state = HTTP2TxProgress::HTTP2ProgClosed;
+                            if stream_tx.progress_ts == HTTP2TxProgress::HTTP2ProgClosed
+                                && stream_tx.progress_tc == HTTP2TxProgress::HTTP2ProgClosed
+                            {
+                                stream_tx.progress_ts = HTTP2TxProgress::HTTP2ProgComplete;
+                                stream_tx.progress_tc = HTTP2TxProgress::HTTP2ProgComplete;
+                            }
+                        }
+                    } else if *state < HTTP2TxProgress::HTTP2ProgHeaders {
+                        *state = HTTP2TxProgress::HTTP2ProgHeaders;
+                    }
+                }
+                HTTP2FrameTypeData::DATA => {
+                    if header.flags & parser::HTTP2_FLAG_HEADER_EOS != 0 {
+                        if *state < HTTP2TxProgress::HTTP2ProgClosed {
+                            *state = HTTP2TxProgress::HTTP2ProgClosed;
+                            if stream_tx.progress_ts == HTTP2TxProgress::HTTP2ProgClosed
+                                && stream_tx.progress_tc == HTTP2TxProgress::HTTP2ProgClosed
+                            {
+                                stream_tx.progress_ts = HTTP2TxProgress::HTTP2ProgComplete;
+                                stream_tx.progress_tc = HTTP2TxProgress::HTTP2ProgComplete;
+                            }
+                        }
+                    } else if *state < HTTP2TxProgress::HTTP2ProgData {
+                        //not end of stream
+                        *state = HTTP2TxProgress::HTTP2ProgData;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
         return r;
     }
@@ -495,7 +718,43 @@ impl HTTP2Transaction {
                         SCAppLayerForceProtocolChange(flow, ALPROTO_DOH2);
                     }
                 }
+                doh.data_buf[dir.index()].clear();
             }
+        }
+    }
+
+    fn handle_data_frame(
+        &mut self, rem: &[u8], hlsafe: usize, dir: Direction, flow: *mut Flow, padded: bool,
+        over: bool,
+    ) {
+        match unsafe { SURICATA_HTTP2_FILE_CONFIG } {
+            Some(sfcm) => {
+                if dir == Direction::ToServer {
+                    self.ft_tc.tx_id = self.tx_id - 1;
+                } else {
+                    self.ft_ts.tx_id = self.tx_id - 1;
+                };
+                let mut dinput = &rem[..hlsafe];
+                if padded && !rem.is_empty() && usize::from(rem[0]) < hlsafe {
+                    dinput = &rem[1..hlsafe - usize::from(rem[0])];
+                }
+                let mut output = Vec::with_capacity(decompression::HTTP2_DECOMPRESSION_CHUNK_SIZE);
+                match self.decompress(dinput, &mut output, dir, sfcm, over, flow) {
+                    Ok(_) => {
+                        if over {
+                            self.handle_dns_data(dir, flow);
+                        }
+                    }
+                    Err(e) => {
+                        if e.kind() == io::ErrorKind::OutOfMemory {
+                            self.set_event(HTTP2Event::CompressionBomb);
+                        } else {
+                            self.set_event(HTTP2Event::FailedDecompression);
+                        }
+                    }
+                }
+            }
+            None => panic!("no SURICATA_HTTP2_FILE_CONFIG"),
         }
     }
 }
@@ -524,6 +783,7 @@ pub enum HTTP2Event {
     FailedDecompression,
     InvalidRange,
     HeaderIntegerOverflow,
+    HeaderTableOverflow,
     TooManyStreams,
     AuthorityHostMismatch,
     UserinfoInUri,
@@ -531,6 +791,13 @@ pub enum HTTP2Event {
     DnsRequestTooLong,
     DnsResponseTooLong,
     DataStreamZero,
+    TooManyFrames,
+    CompressionBomb,
+    ContinuationWithoutHeaders,
+    TooLongRepeatedHeaders,
+    DifferentHosts,
+    DifferentAuthorities,
+    TooManyHeaders,
 }
 
 pub struct HTTP2DynTable {
@@ -558,9 +825,53 @@ impl HTTP2DynTable {
 }
 
 #[derive(Default)]
+pub(super) struct HTTP2RepeatedHeaders {
+    pub names: HashSet<usize>,
+    pub values: HashSet<usize>,
+    pub size: usize,
+}
+
+impl HTTP2RepeatedHeaders {
+    pub fn add(&mut self, block: &parser::HTTP2FrameHeaderBlock) -> bool {
+        let ptr = match block {
+            parser::HTTP2FrameHeaderBlock::Value(x) => match x.name {
+                parser::HTTP2HeaderValue::StaticIndexed(ns) => ns.as_ptr() as usize,
+                parser::HTTP2HeaderValue::DynamicIndexed(ref nd) => Rc::as_ptr(nd) as usize,
+                parser::HTTP2HeaderValue::Dynamic(_) => {
+                    return false;
+                }
+            },
+            _ => {
+                return false;
+            }
+        };
+        if self.names.insert(ptr) {
+            // was not already in self.names : first time we see this name in the tx
+            if let Some(value) = block.dynamic_value() {
+                _ = self.values.insert(Rc::as_ptr(value) as usize);
+            }
+            return false;
+        }
+        self.size += block.name().len();
+        if let Some(value) = block.dynamic_value() {
+            if Rc::strong_count(value) > 2 && !self.values.insert(Rc::as_ptr(value) as usize) {
+                self.size += block.value().len();
+                // same name+value
+                return true;
+            }
+        }
+        // always keep headers whose name is <= HTTP2_MAX_REPEATED_HEADER_NAME_LEN
+        // and drop bigger ones only when total size reached the threshold
+        return self.size > HTTP2_MAX_REPEATED_HEADERS_SIZE
+            && block.name().len() > HTTP2_MAX_REPEATED_HEADER_NAME_LEN;
+    }
+}
+
+#[derive(Default)]
 struct HTTP2HeaderReassemblyBuffer {
     data: Vec<u8>,
     stream_id: u32,
+    end_stream: bool,
 }
 
 pub struct HTTP2State {
@@ -572,6 +883,9 @@ pub struct HTTP2State {
     dynamic_headers_tc: HTTP2DynTable,
     transactions: VecDeque<HTTP2Transaction>,
     progress: HTTP2ConnectionState,
+
+    comp_len: u64,
+    decomp_len: u64,
 
     c2s_buf: HTTP2HeaderReassemblyBuffer,
     s2c_buf: HTTP2HeaderReassemblyBuffer,
@@ -607,6 +921,8 @@ impl HTTP2State {
             dynamic_headers_tc: HTTP2DynTable::new(),
             transactions: VecDeque::new(),
             progress: HTTP2ConnectionState::Http2StateInit,
+            comp_len: 0,
+            decomp_len: 0,
             c2s_buf: HTTP2HeaderReassemblyBuffer::default(),
             s2c_buf: HTTP2HeaderReassemblyBuffer::default(),
         }
@@ -647,36 +963,30 @@ impl HTTP2State {
 
     // Free a transaction by ID.
     fn free_tx(&mut self, tx_id: u64) {
-        let len = self.transactions.len();
-        let mut found = false;
-        let mut index = 0;
-        for i in 0..len {
-            let tx = &mut self.transactions[i];
-            if tx.tx_id == tx_id + 1 {
-                found = true;
-                index = i;
-                // this should be in HTTP2Transaction::free
-                // but we need state's file container cf https://redmine.openinfosecfoundation.org/issues/4444
-                if !tx.file_range.is_null() {
-                    if let Some(sfcm) = unsafe { SURICATA_HTTP2_FILE_CONFIG } {
-                        unsafe {
-                            SCHTPFileCloseHandleRange(
-                                sfcm.files_sbcfg,
-                                &mut tx.ft_tc.file,
-                                0,
-                                tx.file_range,
-                                std::ptr::null_mut(),
-                                0,
-                            );
-                            SCHttpRangeFreeBlock(tx.file_range);
-                        }
-                        tx.file_range = std::ptr::null_mut();
+        if let Some(index) = self
+            .transactions
+            .iter()
+            .position(|tx| tx.tx_id == tx_id + 1)
+        {
+            let tx = &mut self.transactions[index];
+            // this should be in HTTP2Transaction::free
+            // but we need state's file container cf https://redmine.openinfosecfoundation.org/issues/4444
+            if !tx.file_range.is_null() {
+                if let Some(sfcm) = unsafe { SURICATA_HTTP2_FILE_CONFIG } {
+                    unsafe {
+                        SCHTPFileCloseHandleRange(
+                            sfcm.files_sbcfg,
+                            &mut tx.ft_tc.file,
+                            0,
+                            tx.file_range,
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        SCHttpRangeFreeBlock(tx.file_range);
                     }
+                    tx.file_range = std::ptr::null_mut();
                 }
-                break;
             }
-        }
-        if found {
             self.transactions.remove(index);
         }
     }
@@ -716,13 +1026,20 @@ impl HTTP2State {
         return sid;
     }
 
-    fn create_global_tx(&mut self) -> &mut HTTP2Transaction {
+    fn create_global_tx(&mut self, dir: Direction) -> &mut HTTP2Transaction {
         //special transaction with only one frame
         //as it affects the global connection, there is no end to it
         let mut tx = HTTP2Transaction::new();
+        tx.tx_data = AppLayerTxData::for_direction(dir);
+        tx.tx_data.0.tx_type = HTTP2TxType::HTTP2TxTypeGlobal as u8;
+        // a parser with tx types must fill both eop fields: the end state
+        // helper asserts on 0
+        tx.tx_data.0.tx_type_eop_ts = HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete as u8;
+        tx.tx_data.0.tx_type_eop_tc = HTTP2TxGlobalProgress::HTTP2ProgGlobalComplete as u8;
         self.tx_id += 1;
         tx.tx_id = self.tx_id;
-        tx.state = HTTP2TransactionState::HTTP2StateGlobal;
+        tx.progress = HTTP2Progress::GLOBAL(HTTP2GlobalProgress::complete());
+        SCLogDebug!("global tx created {:?}", tx);
         // a global tx (stream id 0) does not hold files cf RFC 9113 section 5.1.1
         self.transactions.push_back(tx);
         return self.transactions.back_mut().unwrap();
@@ -734,19 +1051,20 @@ impl HTTP2State {
         if header.stream_id == 0 {
             if self.transactions.len() >= unsafe { HTTP2_MAX_STREAMS } {
                 for tx_old in &mut self.transactions {
-                    if tx_old.state == HTTP2TransactionState::HTTP2StateTodrop {
+                    if tx_old.to_drop {
                         // loop was already run
                         break;
                     }
                     tx_old.set_event(HTTP2Event::TooManyStreams);
                     // use a distinct state, even if we do not log it
-                    tx_old.state = HTTP2TransactionState::HTTP2StateTodrop;
+                    tx_old.progress = HTTP2Progress::STREAM(HTTP2StreamProgress::complete());
+                    tx_old.to_drop = true;
                     tx_old.tx_data.0.updated_tc = true;
                     tx_old.tx_data.0.updated_ts = true;
                 }
                 return None;
             }
-            return Some(self.create_global_tx());
+            return Some(self.create_global_tx(dir));
         }
         let sid = match data {
             //yes, the right stream_id for Suricata is not the header one
@@ -763,7 +1081,7 @@ impl HTTP2State {
         };
         let index = self.find_tx_index(sid);
         if index > 0 {
-            if self.transactions[index - 1].state == HTTP2TransactionState::HTTP2StateClosed {
+            if self.transactions[index - 1].progress.is_complete() {
                 //these frames can be received in this state for a short period
                 if header.ftype != parser::HTTP2FrameType::RstStream as u8
                     && header.ftype != parser::HTTP2FrameType::WindowUpdate as u8
@@ -783,13 +1101,14 @@ impl HTTP2State {
             // do not use SETTINGS_MAX_CONCURRENT_STREAMS as it can grow too much
             if self.transactions.len() >= unsafe { HTTP2_MAX_STREAMS } {
                 for tx_old in &mut self.transactions {
-                    if tx_old.state == HTTP2TransactionState::HTTP2StateTodrop {
+                    if tx_old.to_drop {
                         // loop was already run
                         break;
                     }
                     tx_old.set_event(HTTP2Event::TooManyStreams);
                     // use a distinct state, even if we do not log it
-                    tx_old.state = HTTP2TransactionState::HTTP2StateTodrop;
+                    tx_old.progress = HTTP2Progress::STREAM(HTTP2StreamProgress::complete());
+                    tx_old.to_drop = true;
                     tx_old.tx_data.0.updated_tc = true;
                     tx_old.tx_data.0.updated_ts = true;
                 }
@@ -799,65 +1118,84 @@ impl HTTP2State {
             self.tx_id += 1;
             tx.tx_id = self.tx_id;
             tx.stream_id = sid;
-            tx.state = HTTP2TransactionState::HTTP2StateOpen;
             tx.tx_data.update_file_flags(self.state_data.file_flags);
             tx.update_file_flags(tx.tx_data.0.file_flags);
             tx.tx_data.0.file_tx = STREAM_TOSERVER | STREAM_TOCLIENT; // might hold files in both directions
+            tx.tx_data.0.tx_type = HTTP2TxType::HTTP2TxTypeStream as u8;
+            // a parser with tx types must fill both eop fields: the end state
+            // helper asserts on 0
+            tx.tx_data.0.tx_type_eop_ts = HTTP2TxProgress::HTTP2ProgComplete as u8;
+            tx.tx_data.0.tx_type_eop_tc = HTTP2TxProgress::HTTP2ProgComplete as u8;
             self.transactions.push_back(tx);
             return Some(self.transactions.back_mut().unwrap());
         }
     }
 
-    fn process_headers(&mut self, blocks: &Vec<parser::HTTP2FrameHeaderBlock>, dir: Direction) {
-        let (mut update, mut sizeup) = (false, 0);
+    fn process_headers(
+        &mut self, blocks: &Vec<parser::HTTP2FrameHeaderBlock>, dir: Direction,
+    ) -> Vec<HTTP2Event> {
+        let mut events = Vec::new();
+        let mut repeated = HTTP2RepeatedHeaders::default();
+        let mut has_repeated = false;
         for block in blocks {
-            if block.error >= parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeError {
-                self.set_event(HTTP2Event::InvalidHeader);
-            } else if block.error == parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeSizeUpdate {
-                update = true;
-                if block.sizeupdate > sizeup {
-                    sizeup = block.sizeupdate;
-                }
-            } else if block.error
+            if block.status() >= parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeError {
+                events.push(HTTP2Event::InvalidHeader);
+            } else if block.status()
                 == parser::HTTP2HeaderDecodeStatus::HTTP2HeaderDecodeIntegerOverflow
             {
-                self.set_event(HTTP2Event::HeaderIntegerOverflow);
+                events.push(HTTP2Event::HeaderIntegerOverflow);
+            }
+            if !has_repeated
+                && repeated.add(block)
+                && repeated.size > HTTP2_MAX_REPEATED_HEADERS_SIZE
+            {
+                events.push(HTTP2Event::TooLongRepeatedHeaders);
+                has_repeated = true;
             }
         }
-        if update {
-            //borrow checker forbids to pass directly dyn_headers
-            let dyn_headers = if dir == Direction::ToClient {
-                &mut self.dynamic_headers_tc
-            } else {
-                &mut self.dynamic_headers_ts
-            };
-            dyn_headers.max_size = sizeup as usize;
+        let dyn_headers = if dir == Direction::ToClient {
+            &mut self.dynamic_headers_tc
+        } else {
+            &mut self.dynamic_headers_ts
+        };
+        if dyn_headers.overflow == 2 {
+            // event only once
+            dyn_headers.overflow = 3;
+            events.push(HTTP2Event::HeaderTableOverflow);
         }
+        return events;
     }
 
     fn parse_frame_data(
         &mut self, head: &parser::HTTP2FrameHeader, input: &[u8], complete: bool, dir: Direction,
         reass_limit_reached: &mut bool,
-    ) -> HTTP2FrameTypeData {
+    ) -> (HTTP2FrameTypeData, Vec<HTTP2Event>) {
         let ftype = head.ftype;
         let hflags = head.flags;
-        match num::FromPrimitive::from_u8(ftype) {
+        let mut events = Vec::new();
+        match num_traits::FromPrimitive::from_u8(ftype) {
             Some(parser::HTTP2FrameType::GoAway) => {
                 if input.len() < HTTP2_FRAME_GOAWAY_LEN {
-                    self.set_event(HTTP2Event::InvalidFrameLength);
-                    return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                        reason: HTTP2FrameUnhandledReason::Incomplete,
-                    });
+                    events.push(HTTP2Event::InvalidFrameLength);
+                    return (
+                        HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                            reason: HTTP2FrameUnhandledReason::Incomplete,
+                        }),
+                        events,
+                    );
                 }
                 match parser::http2_parse_frame_goaway(input) {
                     Ok((_, goaway)) => {
-                        return HTTP2FrameTypeData::GOAWAY(goaway);
+                        return (HTTP2FrameTypeData::GOAWAY(goaway), events);
                     }
                     Err(_) => {
-                        self.set_event(HTTP2Event::InvalidFrameData);
-                        return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                            reason: HTTP2FrameUnhandledReason::ParsingError,
-                        });
+                        events.push(HTTP2Event::InvalidFrameData);
+                        return (
+                            HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                reason: HTTP2FrameUnhandledReason::ParsingError,
+                            }),
+                            events,
+                        );
                     }
                 }
             }
@@ -883,84 +1221,111 @@ impl HTTP2State {
                             }
                         }
                         //we could set an event on remaining data
-                        return HTTP2FrameTypeData::SETTINGS(set);
+                        return (HTTP2FrameTypeData::SETTINGS(set), events);
                     }
                     Err(Err::Incomplete(_)) => {
                         if complete {
-                            self.set_event(HTTP2Event::InvalidFrameData);
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::ParsingError,
-                            });
+                            events.push(HTTP2Event::InvalidFrameData);
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::ParsingError,
+                                }),
+                                events,
+                            );
                         } else {
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::TooLong,
-                            });
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::TooLong,
+                                }),
+                                events,
+                            );
                         }
                     }
                     Err(_) => {
-                        self.set_event(HTTP2Event::InvalidFrameData);
-                        return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                            reason: HTTP2FrameUnhandledReason::ParsingError,
-                        });
+                        events.push(HTTP2Event::InvalidFrameData);
+                        return (
+                            HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                reason: HTTP2FrameUnhandledReason::ParsingError,
+                            }),
+                            events,
+                        );
                     }
                 }
             }
             Some(parser::HTTP2FrameType::RstStream) => {
                 if input.len() != HTTP2_FRAME_RSTSTREAM_LEN {
-                    self.set_event(HTTP2Event::InvalidFrameLength);
-                    return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                        reason: HTTP2FrameUnhandledReason::Incomplete,
-                    });
+                    events.push(HTTP2Event::InvalidFrameLength);
+                    return (
+                        HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                            reason: HTTP2FrameUnhandledReason::Incomplete,
+                        }),
+                        events,
+                    );
                 } else {
                     match parser::http2_parse_frame_rststream(input) {
                         Ok((_, rst)) => {
-                            return HTTP2FrameTypeData::RSTSTREAM(rst);
+                            return (HTTP2FrameTypeData::RSTSTREAM(rst), events);
                         }
                         Err(_) => {
-                            self.set_event(HTTP2Event::InvalidFrameData);
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::ParsingError,
-                            });
+                            events.push(HTTP2Event::InvalidFrameData);
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::ParsingError,
+                                }),
+                                events,
+                            );
                         }
                     }
                 }
             }
             Some(parser::HTTP2FrameType::Priority) => {
                 if input.len() != HTTP2_FRAME_PRIORITY_LEN {
-                    self.set_event(HTTP2Event::InvalidFrameLength);
-                    return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                        reason: HTTP2FrameUnhandledReason::Incomplete,
-                    });
+                    events.push(HTTP2Event::InvalidFrameLength);
+                    return (
+                        HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                            reason: HTTP2FrameUnhandledReason::Incomplete,
+                        }),
+                        events,
+                    );
                 } else {
                     match parser::http2_parse_frame_priority(input) {
                         Ok((_, priority)) => {
-                            return HTTP2FrameTypeData::PRIORITY(priority);
+                            return (HTTP2FrameTypeData::PRIORITY(priority), events);
                         }
                         Err(_) => {
-                            self.set_event(HTTP2Event::InvalidFrameData);
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::ParsingError,
-                            });
+                            events.push(HTTP2Event::InvalidFrameData);
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::ParsingError,
+                                }),
+                                events,
+                            );
                         }
                     }
                 }
             }
             Some(parser::HTTP2FrameType::WindowUpdate) => {
                 if input.len() != HTTP2_FRAME_WINDOWUPDATE_LEN {
-                    self.set_event(HTTP2Event::InvalidFrameLength);
-                    return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                        reason: HTTP2FrameUnhandledReason::Incomplete,
-                    });
+                    events.push(HTTP2Event::InvalidFrameLength);
+                    return (
+                        HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                            reason: HTTP2FrameUnhandledReason::Incomplete,
+                        }),
+                        events,
+                    );
                 } else {
                     match parser::http2_parse_frame_windowupdate(input) {
                         Ok((_, wu)) => {
-                            return HTTP2FrameTypeData::WINDOWUPDATE(wu);
+                            return (HTTP2FrameTypeData::WINDOWUPDATE(wu), events);
                         }
                         Err(_) => {
-                            self.set_event(HTTP2Event::InvalidFrameData);
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::ParsingError,
-                            });
+                            events.push(HTTP2Event::InvalidFrameData);
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::ParsingError,
+                                }),
+                                events,
+                            );
                         }
                     }
                 }
@@ -971,33 +1336,44 @@ impl HTTP2State {
                 } else {
                     &mut self.dynamic_headers_ts
                 };
-                match parser::http2_parse_frame_push_promise(input, hflags, dyn_headers) {
+                match parser::http2_parse_frame_push_promise(input, hflags, dyn_headers, unsafe {
+                    HTTP2_MAX_HEADER_COUNT
+                }) {
                     Ok((_, hs)) => {
-                        self.process_headers(&hs.blocks, dir);
-                        return HTTP2FrameTypeData::PUSHPROMISE(hs);
+                        events.extend(self.process_headers(&hs.blocks, dir));
+                        return (HTTP2FrameTypeData::PUSHPROMISE(hs), events);
                     }
                     Err(Err::Incomplete(_)) => {
                         if complete {
-                            self.set_event(HTTP2Event::InvalidFrameData);
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::ParsingError,
-                            });
+                            events.push(HTTP2Event::InvalidFrameData);
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::ParsingError,
+                                }),
+                                events,
+                            );
                         } else {
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::TooLong,
-                            });
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::TooLong,
+                                }),
+                                events,
+                            );
                         }
                     }
                     Err(_) => {
-                        self.set_event(HTTP2Event::InvalidFrameData);
-                        return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                            reason: HTTP2FrameUnhandledReason::ParsingError,
-                        });
+                        events.push(HTTP2Event::InvalidFrameData);
+                        return (
+                            HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                reason: HTTP2FrameUnhandledReason::ParsingError,
+                            }),
+                            events,
+                        );
                     }
                 }
             }
             Some(parser::HTTP2FrameType::Data) => {
-                return HTTP2FrameTypeData::DATA;
+                return (HTTP2FrameTypeData::DATA, events);
             }
             Some(parser::HTTP2FrameType::Continuation) => {
                 let buf = if dir == Direction::ToClient {
@@ -1014,10 +1390,16 @@ impl HTTP2State {
                         *reass_limit_reached = true;
                     }
                     if head.flags & parser::HTTP2_FLAG_HEADER_END_HEADERS == 0 {
-                        let hs = parser::HTTP2FrameContinuation { blocks: Vec::new() };
-                        return HTTP2FrameTypeData::CONTINUATION(hs);
+                        let hs = parser::HTTP2FrameContinuation {
+                            blocks: Vec::new(),
+                            end_stream: false,
+                        };
+                        return (HTTP2FrameTypeData::CONTINUATION(hs), events);
                     }
-                } // else try to parse anyways
+                } else {
+                    events.push(HTTP2Event::ContinuationWithoutHeaders);
+                }
+                // else try to parse anyways
                 let input_reass = if head.stream_id == buf.stream_id {
                     &buf.data
                 } else {
@@ -1029,40 +1411,58 @@ impl HTTP2State {
                 } else {
                     &mut self.dynamic_headers_ts
                 };
-                match parser::http2_parse_frame_continuation(input_reass, dyn_headers) {
-                    Ok((_, hs)) => {
-                        if head.stream_id == buf.stream_id {
+                match parser::http2_parse_frame_continuation(input_reass, dyn_headers, unsafe {
+                    HTTP2_MAX_HEADER_COUNT
+                }) {
+                    Ok((_, mut hs)) => {
+                        let same = head.stream_id == buf.stream_id;
+                        if same {
                             buf.stream_id = 0;
                             buf.data.clear();
                         }
-                        self.process_headers(&hs.blocks, dir);
-                        return HTTP2FrameTypeData::CONTINUATION(hs);
+                        hs.end_stream = buf.end_stream;
+                        if same {
+                            buf.end_stream = false;
+                        }
+                        events.extend(self.process_headers(&hs.blocks, dir));
+                        return (HTTP2FrameTypeData::CONTINUATION(hs), events);
                     }
                     Err(Err::Incomplete(_)) => {
                         if head.stream_id == buf.stream_id {
                             buf.stream_id = 0;
                             buf.data.clear();
+                            buf.end_stream = false;
                         }
                         if complete {
-                            self.set_event(HTTP2Event::InvalidFrameData);
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::ParsingError,
-                            });
+                            events.push(HTTP2Event::InvalidFrameData);
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::ParsingError,
+                                }),
+                                events,
+                            );
                         } else {
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::TooLong,
-                            });
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::TooLong,
+                                }),
+                                events,
+                            );
                         }
                     }
                     Err(_) => {
                         if head.stream_id == buf.stream_id {
                             buf.stream_id = 0;
                             buf.data.clear();
+                            buf.end_stream = false;
                         }
-                        self.set_event(HTTP2Event::InvalidFrameData);
-                        return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                            reason: HTTP2FrameUnhandledReason::ParsingError,
-                        });
+                        events.push(HTTP2Event::InvalidFrameData);
+                        return (
+                            HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                reason: HTTP2FrameUnhandledReason::ParsingError,
+                            }),
+                            events,
+                        );
                     }
                 }
             }
@@ -1074,56 +1474,77 @@ impl HTTP2State {
                         &mut self.c2s_buf
                     };
                     buf.data.clear();
-                    buf.data.extend(input);
-                    buf.stream_id = head.stream_id;
-                    let hs = parser::HTTP2FrameHeaders {
-                        padlength: None,
-                        priority: None,
-                        blocks: Vec::new(),
-                    };
-                    return HTTP2FrameTypeData::HEADERS(hs);
+                    buf.end_stream = head.flags & parser::HTTP2_FLAG_HEADER_EOS != 0;
+                    if let Ok((rem_hpack, hs)) = parser::get_frame_headers_hpack(input, hflags) {
+                        // store only the HPACK fragment: skip Pad Length, Priority, and trailing padding
+                        buf.data.extend(rem_hpack);
+                        buf.stream_id = head.stream_id;
+                        return (HTTP2FrameTypeData::HEADERS(hs), events);
+                    } else {
+                        events.push(HTTP2Event::InvalidFrameData);
+                        return (
+                            HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                reason: HTTP2FrameUnhandledReason::ParsingError,
+                            }),
+                            events,
+                        );
+                    }
                 }
                 let dyn_headers = if dir == Direction::ToClient {
                     &mut self.dynamic_headers_tc
                 } else {
                     &mut self.dynamic_headers_ts
                 };
-                match parser::http2_parse_frame_headers(input, hflags, dyn_headers) {
+                match parser::http2_parse_frame_headers(input, hflags, dyn_headers, unsafe {
+                    HTTP2_MAX_HEADER_COUNT
+                }) {
                     Ok((hrem, hs)) => {
-                        self.process_headers(&hs.blocks, dir);
+                        events.extend(self.process_headers(&hs.blocks, dir));
                         if !hrem.is_empty() {
                             SCLogDebug!("Remaining data for HTTP2 headers");
-                            self.set_event(HTTP2Event::ExtraHeaderData);
+                            events.push(HTTP2Event::ExtraHeaderData);
                         }
-                        return HTTP2FrameTypeData::HEADERS(hs);
+                        return (HTTP2FrameTypeData::HEADERS(hs), events);
                     }
                     Err(Err::Incomplete(_)) => {
                         if complete {
-                            self.set_event(HTTP2Event::InvalidFrameData);
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::ParsingError,
-                            });
+                            events.push(HTTP2Event::InvalidFrameData);
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::ParsingError,
+                                }),
+                                events,
+                            );
                         } else {
-                            return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                                reason: HTTP2FrameUnhandledReason::TooLong,
-                            });
+                            return (
+                                HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                    reason: HTTP2FrameUnhandledReason::TooLong,
+                                }),
+                                events,
+                            );
                         }
                     }
                     Err(_) => {
-                        self.set_event(HTTP2Event::InvalidFrameData);
-                        return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                            reason: HTTP2FrameUnhandledReason::ParsingError,
-                        });
+                        events.push(HTTP2Event::InvalidFrameData);
+                        return (
+                            HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                                reason: HTTP2FrameUnhandledReason::ParsingError,
+                            }),
+                            events,
+                        );
                     }
                 }
             }
             Some(parser::HTTP2FrameType::Ping) => {
-                return HTTP2FrameTypeData::PING;
+                return (HTTP2FrameTypeData::PING, events);
             }
             _ => {
-                return HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
-                    reason: HTTP2FrameUnhandledReason::UnknownType,
-                });
+                return (
+                    HTTP2FrameTypeData::UNHANDLED(HTTP2FrameUnhandled {
+                        reason: HTTP2FrameUnhandledReason::UnknownType,
+                    }),
+                    events,
+                );
             }
         }
     }
@@ -1152,7 +1573,11 @@ impl HTTP2State {
                             );
                         } else {
                             self.set_event(HTTP2Event::LongFrameData);
-                            self.request_frame_size = head.length - (rem.len() as u32);
+                            if dir == Direction::ToServer {
+                                self.request_frame_size = head.length - (rem.len() as u32);
+                            } else {
+                                self.response_frame_size = head.length - (rem.len() as u32);
+                            }
                         }
                     }
 
@@ -1192,7 +1617,7 @@ impl HTTP2State {
                         continue;
                     }
                     let mut reass_limit_reached = false;
-                    let txdata = self.parse_frame_data(
+                    let (mut txdata, events) = self.parse_frame_data(
                         &head,
                         &rem[..hlsafe],
                         complete,
@@ -1200,11 +1625,21 @@ impl HTTP2State {
                         &mut reass_limit_reached,
                     );
 
+                    let (comp_len, decomp_len) = (self.comp_len, self.decomp_len);
                     let tx = self.find_or_create_tx(&head, &txdata, dir);
                     if tx.is_none() {
                         return AppLayerResult::err();
                     }
                     let tx = tx.unwrap();
+                    for event in events {
+                        tx.set_event(event);
+                    }
+                    SCLogDebug!(
+                        "tx stream_id {} tx id {} progress {:?}",
+                        tx.stream_id,
+                        tx.tx_id,
+                        tx.progress
+                    );
                     if let Some(frame) = frame_hdr {
                         frame.set_tx(flow, tx.tx_id);
                     }
@@ -1214,7 +1649,23 @@ impl HTTP2State {
                     if let Some(frame) = frame_pdu {
                         frame.set_tx(flow, tx.tx_id);
                     }
-                    if let Some(doh_req_buf) = tx.handle_frame(&head, &txdata, dir) {
+                    // Validate: per RFC 9113 only SETTINGS, WINDOW_UPDATE, PING, and GOAWAY are allowed on stream 0
+                    if head.stream_id == 0
+                        && head.ftype != parser::HTTP2FrameType::Settings as u8
+                        && head.ftype != parser::HTTP2FrameType::WindowUpdate as u8
+                        && head.ftype != parser::HTTP2FrameType::Ping as u8
+                        && head.ftype != parser::HTTP2FrameType::GoAway as u8
+                    {
+                        if head.ftype == parser::HTTP2FrameType::Data as u8 && head.stream_id == 0 {
+                            tx.tx_data.set_event(HTTP2Event::DataStreamZero as u8);
+                        } else {
+                            tx.tx_data.set_event(HTTP2Event::InvalidFrameHeader as u8);
+                        }
+                        input = &rem[hlsafe..];
+                        continue; // skip this frame, continue parsing the next
+                    }
+
+                    if let Some(doh_req_buf) = tx.handle_frame(&head, &mut txdata, dir) {
                         if let Ok(mut dtx) = dns_parse_request(&doh_req_buf, &DnsVariant::Dns) {
                             dtx.id = 1;
                             unsafe {
@@ -1239,58 +1690,42 @@ impl HTTP2State {
                     let ftype = head.ftype;
                     let sid = head.stream_id;
                     let padded = head.flags & parser::HTTP2_FLAG_HEADER_PADDED != 0;
-                    if dir == Direction::ToServer {
-                        tx.frames_ts.push(HTTP2Frame {
+                    let h2frames = if dir == Direction::ToServer {
+                        &mut tx.frames_ts
+                    } else {
+                        &mut tx.frames_tc
+                    };
+                    if h2frames.len() < unsafe { HTTP2_MAX_FRAMES } {
+                        h2frames.push(HTTP2Frame {
                             header: head,
                             data: txdata,
                         });
                     } else {
-                        tx.frames_tc.push(HTTP2Frame {
-                            header: head,
-                            data: txdata,
-                        });
+                        tx.tx_data.set_event(HTTP2Event::TooManyFrames as u8);
                     }
-                    if ftype == parser::HTTP2FrameType::Data as u8 && sid == 0 {
-                        tx.tx_data.set_event(HTTP2Event::DataStreamZero as u8);
-                    } else if ftype == parser::HTTP2FrameType::Data as u8 && sid > 0 {
-                        match unsafe { SURICATA_HTTP2_FILE_CONFIG } {
-                            Some(sfcm) => {
-                                //borrow checker forbids to reuse directly tx
-                                let index = self.find_tx_index(sid);
-                                if index > 0 {
-                                    let tx_same = &mut self.transactions[index - 1];
-                                    if dir == Direction::ToServer {
-                                        tx_same.ft_tc.tx_id = tx_same.tx_id - 1;
-                                    } else {
-                                        tx_same.ft_ts.tx_id = tx_same.tx_id - 1;
-                                    };
-                                    let mut dinput = &rem[..hlsafe];
-                                    if padded && !rem.is_empty() && usize::from(rem[0]) < hlsafe {
-                                        dinput = &rem[1..hlsafe - usize::from(rem[0])];
-                                    }
-                                    let mut output = Vec::with_capacity(
-                                        decompression::HTTP2_DECOMPRESSION_CHUNK_SIZE,
-                                    );
-                                    match tx_same.decompress(
-                                        dinput,
-                                        &mut output,
-                                        dir,
-                                        sfcm,
-                                        over,
-                                        flow,
-                                    ) {
-                                        Ok(_) => {
-                                            if over {
-                                                tx_same.handle_dns_data(dir, flow);
-                                            }
-                                        }
-                                        _ => {
-                                            self.set_event(HTTP2Event::FailedDecompression);
-                                        }
-                                    }
-                                }
+                    if ftype == parser::HTTP2FrameType::Data as u8 && sid > 0 {
+                        tx.handle_data_frame(rem, hlsafe, dir, flow, padded, over);
+                        let (il, ol) = if dir == Direction::ToClient {
+                            (
+                                tx.decoder.decoder_tc.input_len,
+                                tx.decoder.decoder_tc.output_len,
+                            )
+                        } else {
+                            (
+                                tx.decoder.decoder_ts.input_len,
+                                tx.decoder.decoder_ts.output_len,
+                            )
+                        };
+                        let (il, ol) = (il + comp_len, ol + decomp_len);
+                        if ol > decompression::DEFAULT_BOMB_RATIO * il {
+                            if ol > unsafe { HTTP2_COMPRESSION_BOMB_LIMIT } {
+                                tx.set_event(HTTP2Event::CompressionBomb);
+                                return AppLayerResult::err();
                             }
-                            None => panic!("no SURICATA_HTTP2_FILE_CONFIG"),
+                            if over {
+                                self.comp_len += il;
+                                self.decomp_len += ol;
+                            }
                         }
                     }
                     sc_app_layer_parser_trigger_raw_stream_inspection(flow, dir as i32);
@@ -1437,13 +1872,12 @@ unsafe extern "C" fn http2_probing_parser_tc(
 // is typically not unsafe.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 extern "C" fn http2_state_new(
-    orig_state: *mut std::os::raw::c_void, _orig_proto: AppProto,
+    orig_state: *mut std::os::raw::c_void, orig_proto: AppProto,
 ) -> *mut std::os::raw::c_void {
     let state = HTTP2State::new();
     let boxed = Box::new(state);
     let r = Box::into_raw(boxed) as *mut _;
-    if !orig_state.is_null() {
-        //we could check ALPROTO_HTTP1 == orig_proto
+    if !orig_state.is_null() && orig_proto == ALPROTO_HTTP1 as u16 {
         unsafe {
             SCHTTP2MimicHttp1Request(orig_state, r);
         }
@@ -1496,22 +1930,18 @@ unsafe extern "C" fn http2_state_get_tx_count(state: *mut std::os::raw::c_void) 
     return state.tx_id;
 }
 
-unsafe extern "C" fn http2_tx_get_state(tx: *mut std::os::raw::c_void) -> HTTP2TransactionState {
-    let tx = cast_pointer!(tx, HTTP2Transaction);
-    return tx.state;
-}
-
 unsafe extern "C" fn http2_tx_get_alstate_progress(
-    tx: *mut std::os::raw::c_void, _direction: u8,
+    tx: *mut std::os::raw::c_void, direction: u8,
 ) -> std::os::raw::c_int {
-    return http2_tx_get_state(tx) as i32;
+    let tx = cast_pointer!(tx, HTTP2Transaction);
+    return tx.progress.get(direction);
 }
 
 unsafe extern "C" fn http2_getfiles(
     tx: *mut std::os::raw::c_void, direction: u8,
 ) -> AppLayerGetFileState {
     let tx = cast_pointer!(tx, HTTP2Transaction);
-    if let Some(sfcm) = { SURICATA_HTTP2_FILE_CONFIG } {
+    if let Some(sfcm) = SURICATA_HTTP2_FILE_CONFIG {
         if direction & STREAM_TOSERVER != 0 {
             return AppLayerGetFileState {
                 fc: &mut tx.ft_ts.file,
@@ -1532,6 +1962,7 @@ const PARSER_NAME: &[u8] = b"http2\0";
 
 #[no_mangle]
 pub unsafe extern "C" fn SCRegisterHttp2Parser() {
+    let mut http2_enabled = false;
     let default_port = CString::new("[80]").unwrap();
     let mut parser = RustParser {
         name: PARSER_NAME.as_ptr() as *const std::os::raw::c_char,
@@ -1548,8 +1979,8 @@ pub unsafe extern "C" fn SCRegisterHttp2Parser() {
         parse_tc: http2_parse_tc,
         get_tx_count: http2_state_get_tx_count,
         get_tx: http2_state_get_tx,
-        tx_comp_st_ts: HTTP2TransactionState::HTTP2StateClosed as i32,
-        tx_comp_st_tc: HTTP2TransactionState::HTTP2StateClosed as i32,
+        tx_comp_st_ts: HTTP2TxProgress::HTTP2ProgComplete as i32,
+        tx_comp_st_tc: HTTP2TxProgress::HTTP2ProgComplete as i32,
         tx_get_progress: http2_tx_get_alstate_progress,
         get_eventinfo: Some(HTTP2Event::get_event_info),
         get_eventinfo_byid: Some(HTTP2Event::get_event_info_by_id),
@@ -1574,12 +2005,20 @@ pub unsafe extern "C" fn SCRegisterHttp2Parser() {
         ALPROTO_HTTP2 = alproto;
         if SCAppLayerParserConfParserEnabled(ip_proto_str.as_ptr(), parser.name) != 0 {
             let _ = AppLayerRegisterParser(&parser, alproto);
+            http2_enabled = true;
         }
         if let Some(val) = conf_get("app-layer.protocols.http2.max-streams") {
             if let Ok(v) = val.parse::<usize>() {
                 HTTP2_MAX_STREAMS = v;
             } else {
                 SCLogError!("Invalid value for http2.max-streams");
+            }
+        }
+        if let Some(val) = conf_get("app-layer.protocols.http2.max-frames") {
+            if let Ok(v) = val.parse::<usize>() {
+                HTTP2_MAX_FRAMES = v;
+            } else {
+                SCLogError!("Invalid value for http2.max-frames");
             }
         }
         if let Some(val) = conf_get("app-layer.protocols.http2.max-table-size") {
@@ -1596,7 +2035,50 @@ pub unsafe extern "C" fn SCRegisterHttp2Parser() {
                 SCLogError!("Invalid value for http2.max-reassembly-size");
             }
         }
+        if let Some(val) = conf_get("app-layer.protocols.http2.max-header-count") {
+            match val.parse::<usize>() {
+                Ok(v) if v > 0 => {
+                    HTTP2_MAX_HEADER_COUNT = v;
+                }
+                _ => {
+                    SCLogError!("Invalid value for http2.max-header-count");
+                }
+            }
+        }
+        if let Some(val) = conf_get("app-layer.protocols.http2.compression-bomb-limit") {
+            if let Ok(v) = get_memval(val) {
+                HTTP2_COMPRESSION_BOMB_LIMIT = v;
+            } else {
+                SCLogWarning!("Invalid value for http2.compression-bomb-limit");
+            }
+        }
+        if let Some(val) = conf_get("app-layer.protocols.http2.brotli-memcap") {
+            if let Ok(v) = get_memval(val) {
+                if v > usize::MAX as u64 {
+                    SCLogWarning!("Too big value for http2.brotli-memcap");
+                } else {
+                    decompression::HTTP2_BROTLI_MEMCAP
+                        .store(v as usize, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else {
+                SCLogWarning!("Invalid value for http2.brotli-memcap");
+            }
+        }
         SCAppLayerParserRegisterLogger(IPPROTO_TCP, ALPROTO_HTTP2);
+
+        SCAppLayerParserRegisterGetTxSubStateFuncs(
+            ALPROTO_HTTP2,
+            HTTP2TxType::HTTP2TxTypeStream as u8,
+            Some(HTTP2TxProgress::ffi_id_from_name),
+            Some(HTTP2TxProgress::ffi_name_from_id),
+        );
+        SCAppLayerParserRegisterGetTxSubStateFuncs(
+            ALPROTO_HTTP2,
+            HTTP2TxType::HTTP2TxTypeGlobal as u8,
+            Some(HTTP2TxGlobalProgress::ffi_id_from_name),
+            Some(HTTP2TxGlobalProgress::ffi_name_from_id),
+        );
+
         SCLogDebug!("Rust http2 parser registered.");
     } else {
         SCLogNotice!("Protocol detector and parser disabled for HTTP2.");
@@ -1610,7 +2092,11 @@ pub unsafe extern "C" fn SCRegisterHttp2Parser() {
         let alproto = applayer_register_protocol_detection(&parser, 1);
         ALPROTO_DOH2 = alproto;
         if SCAppLayerParserConfParserEnabled(ip_proto_str.as_ptr(), parser.name) != 0 {
-            let _ = AppLayerRegisterParser(&parser, alproto);
+            if http2_enabled {
+                let _ = AppLayerRegisterParser(&parser, alproto);
+            } else {
+                SCLogWarning!("DOH2 cannot be enabled if http2 is disabled");
+            }
         } else {
             SCLogWarning!("DOH2 is not meant to be detection-only.");
         }
